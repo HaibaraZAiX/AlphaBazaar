@@ -57,7 +57,10 @@ public sealed class StateDumpPlugin : BaseUnityPlugin
         Directory.CreateDirectory(Path.Combine(OutDir, "cmd"));
         var harmony = _harmony = new Harmony("com.alphabazaar.plugin");
         harmony.PatchAll(typeof(Hooks));
-        harmony.Patch(AccessTools.Method(typeof(Cmd).Assembly.GetType("TheBazaar.NetMessageProcessor"), "ReceiveOrQueue"),
+        // Newer clients have two overloads, and looking one up by name alone throws (ambiguous match). The short one
+        // only calls the long one, so the one with the most parameters sees every message exactly once.
+        harmony.Patch(AccessTools.GetDeclaredMethods(typeof(Cmd).Assembly.GetType("TheBazaar.NetMessageProcessor"))
+                .Where(m => m.Name == "ReceiveOrQueue").OrderByDescending(m => m.GetParameters().Length).First(),
             prefix: new HarmonyMethod(typeof(Hooks), nameof(Hooks.BeforeMessage)));
         // While a bot plays or captures, the real mouse resting on the game window must not lift a
         // card and open its tooltip over the others: hovering is ignored (nobody is playing by hand).
@@ -126,6 +129,37 @@ internal static class Hooks
     [HarmonyPrefix]
     [HarmonyPatch(typeof(GameServiceManager), nameof(GameServiceManager.StartOrReverseTimeLerp))]
     private static bool BeforeTimeLerp(bool slowDown) => !(slowDown && Autoplay.On);
+}
+
+/// <summary>Puts a finished .tmp file in place of the one drive.py reads. macOS lets a file be replaced while another
+/// process has it open; Windows refuses for as long as it is open, which for drive.py is a moment. So: a few quick
+/// tries, then the contents are copied over (drive.py reads again when it meets a half-written file).</summary>
+internal static class StateFiles
+{
+    internal static void Swap(string tmp, string path)
+    {
+        for (var attempt = 0; ; attempt++)
+        {
+            try
+            {
+                if (File.Exists(path))
+                    File.Replace(tmp, path, null);
+                else
+                    File.Move(tmp, path);
+                return;
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                if (attempt < 4)
+                {
+                    Thread.Sleep(2);
+                    continue;
+                }
+                File.Copy(tmp, path, true);
+                return;
+            }
+        }
+    }
 }
 
 /// <summary>autoplay.flag in the state folder: a bot is playing, so hover pauses are switched off.
@@ -370,10 +404,7 @@ internal static class Visuals
         });
         Dump.Append("settled.jsonl", line);
         File.WriteAllText(path + ".tmp", line);
-        if (File.Exists(path))
-            File.Replace(path + ".tmp", path, null);
-        else
-            File.Move(path + ".tmp", path);
+        StateFiles.Swap(path + ".tmp", path);
     }
 
     /// <summary>Why a move should wait, or null when the board has been at rest for 0.3 s.</summary>
@@ -1075,10 +1106,8 @@ internal static class Dump
         var path = Path.Combine(StateDumpPlugin.OutDir, "state.json");
         var tmp = path + ".tmp";
         File.WriteAllText(tmp, line);
-        if (File.Exists(path))
-            File.Replace(tmp, path, null);
-        else
-            File.Move(tmp, path);
+        try { StateFiles.Swap(tmp, path); }
+        catch (Exception) { _lastBody = ""; throw; }  // write it again at the next poll
     }
 
     private static Dictionary<string, object?> Body()
@@ -1590,8 +1619,7 @@ internal static class AiHud
             });
             var tmp = ModeFile + ".tmp";
             File.WriteAllText(tmp, payload);
-            if (File.Exists(ModeFile)) File.Delete(ModeFile);
-            File.Move(tmp, ModeFile);
+            StateFiles.Swap(tmp, ModeFile);
             _modeLastWrite = File.GetLastWriteTimeUtc(ModeFile);
 
             var autoFlag = Path.Combine(StateDumpPlugin.OutDir, "autoplay.flag");
@@ -2524,9 +2552,9 @@ internal static class Ui
         {
             selected,
             random = PlayerPreferences.Data.RandomHeroEnabled,
-            owned = TheBazaar.ClientCache.OwnedHeroes.HasData
-                ? TheBazaar.ClientCache.OwnedHeroes.Value.Select(h => h.heroId).ToList()
-                : new List<string>(),
+            // Newer clients dropped ClientCache.OwnedHeroes; HeroManager.OwnsHero is what SelectHero below asks too.
+            owned = Enum.GetValues(typeof(EHero)).Cast<EHero>()
+                .Where(h => h != EHero.Common && TheBazaar.HeroManager.OwnsHero(h)).Select(h => h.ToString()).ToList(),
         }, Formatting.Indented));
     }
 

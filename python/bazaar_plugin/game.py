@@ -8,13 +8,13 @@
 Recordings are moved to .cache/bazaar_plugin/recordings/<timestamp>/ so a new session starts clean.
 """
 import os
-import shutil
 import subprocess
 import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import bazaar_ctl  # noqa: E402
+import state_files  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 GAME = bazaar_ctl.state_text.GAME
@@ -34,7 +34,7 @@ def save_recording():
     os.makedirs(target, exist_ok=True)
     for name in os.listdir(STATE_DIR):
         if name.endswith((".jsonl", ".json")) or name in ("shots", "video"):
-            shutil.move(os.path.join(STATE_DIR, name), os.path.join(target, name))
+            state_files.move(os.path.join(STATE_DIR, name), os.path.join(target, name))
     print(f"recording saved to {os.path.relpath(target, HERE)}")
 
 
@@ -88,6 +88,8 @@ def resume(timeout: float = 120):
 
 
 def main():
+    if os.name == "nt":
+        sys.exit("game.py starts and stops the game on macOS only; on Windows start it from Steam")
     verb = sys.argv[1] if len(sys.argv) > 1 else "restart"
     if verb == "stop":
         stop()

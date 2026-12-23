@@ -21,8 +21,10 @@ public static class LiveServer
         var output = new StreamWriter(protocol) { AutoFlush = true };
         var encoder = world.NewEncoder();
         output.WriteLine(JsonConvert.SerializeObject(Header(world)));
+        // UTF-8 whatever the system's code page is: Console.In would read GBK on a Chinese Windows.
+        using var input = new StreamReader(Console.OpenStandardInput(), new System.Text.UTF8Encoding(false));
         string? line;
-        while ((line = Console.In.ReadLine()) is not null)
+        while ((line = input.ReadLine()) is not null)
         {
             if (string.IsNullOrWhiteSpace(line)) continue;
             JObject reply;

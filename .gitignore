@@ -20,3 +20,8 @@ __pycache__/
 *.pyc
 .DS_Store
 *.log
+
+# Windows setup: the remembered game folder, the downloaded weights archive; session recordings
+.bazaar_game
+alphabazaar-*-weights.tar.gz*
+.cache/

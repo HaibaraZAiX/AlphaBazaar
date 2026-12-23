@@ -54,13 +54,60 @@ public sealed class ModelPlacement : IPlacementProvider, IDisposable
             Connect();
             return;
         }
-        _process = Process.Start(new ProcessStartInfo("/bin/sh", new[] { "-c", command })
-            { RedirectStandardInput = true, RedirectStandardOutput = true, UseShellExecute = false })!;
+        _process = Process.Start(StartInfo(command))!;
         _reader = _process.StandardOutput;
         _writer = _process.StandardInput;
         var ready = _reader.ReadLine();
         if (ready is null || !ready.Contains("ready"))
             throw new InvalidOperationException($"the placement model did not start: {command}");
+    }
+
+    /// <summary>The command through /bin/sh; Windows has none, so there the words are split here and started directly.</summary>
+    private static ProcessStartInfo StartInfo(string command)
+    {
+        if (!OperatingSystem.IsWindows())
+            return new ProcessStartInfo("/bin/sh", new[] { "-c", command })
+                { RedirectStandardInput = true, RedirectStandardOutput = true, UseShellExecute = false };
+        var words = ShellWords(command);
+        var utf8 = new System.Text.UTF8Encoding(false);
+        var info = new ProcessStartInfo(words[0], words.Skip(1))
+        {
+            RedirectStandardInput = true, RedirectStandardOutput = true, UseShellExecute = false,
+            StandardInputEncoding = utf8, StandardOutputEncoding = utf8,
+        };
+        info.Environment["PYTHONUTF8"] = "1";
+        return info;
+    }
+
+    /// <summary>Splits what Python's shlex.quote joined: blanks separate words, '...' is literal, "..." may hold a quoted
+    /// single quote. A backslash is an ordinary character (Windows paths).</summary>
+    internal static List<string> ShellWords(string command)
+    {
+        var words = new List<string>();
+        var word = new System.Text.StringBuilder();
+        var (inWord, quote) = (false, '\0');
+        foreach (var c in command)
+        {
+            if (quote != '\0')
+            {
+                if (c == quote) quote = '\0';
+                else word.Append(c);
+            }
+            else if (c is '\'' or '"') (quote, inWord) = (c, true);
+            else if (char.IsWhiteSpace(c))
+            {
+                if (inWord) words.Add(word.ToString());
+                word.Clear();
+                inWord = false;
+            }
+            else
+            {
+                word.Append(c);
+                inWord = true;
+            }
+        }
+        if (inWord) words.Add(word.ToString());
+        return words.Count > 0 ? words : throw new ArgumentException("empty placement model command");
     }
 
     /// <summary>(Re)connects to the model server's socket and reads its ready line.</summary>

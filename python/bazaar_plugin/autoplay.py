@@ -352,7 +352,7 @@ def in_run(bot: Bot) -> bool:
     """A run is going on (not over, not the main menu)."""
     try:
         page = (bot.br.state().get("state") or {}).get("name")
-    except (FileNotFoundError, json.JSONDecodeError):
+    except (FileNotFoundError, PermissionError, json.JSONDecodeError):
         return False
     return page not in (None, "EndRunVictory", "EndRunDefeat")
 

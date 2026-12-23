@@ -13,6 +13,7 @@ import base64
 import json
 import os
 import shlex
+import shutil
 import subprocess
 import sys
 
@@ -20,7 +21,20 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 RESEARCH = os.path.normpath(os.path.join(HERE, "..", ".."))
 CACHE = os.path.abspath(os.environ["LIVE_RL_CACHE"]) if os.environ.get("LIVE_RL_CACHE") else os.path.join(RESEARCH, ".cache", "live_rl")
 DLL = os.path.abspath(os.environ["LIVE_RL_DLL"]) if os.environ.get("LIVE_RL_DLL") else os.path.join(CACHE, "bin", "BazaarSandbox.dll")
-DOTNET = os.path.expanduser("~/.dotnet/dotnet")
+
+
+def _dotnet():
+    """DOTNET, ~/.dotnet (dotnet-install.sh), the one on PATH, or where the Windows installer puts it."""
+    home = os.path.expanduser("~/.dotnet/dotnet")
+    if os.environ.get("DOTNET"):
+        return os.environ["DOTNET"]
+    if os.path.exists(home):
+        return home
+    installed = os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"), "dotnet", "dotnet.exe")
+    return shutil.which("dotnet") or (installed if os.path.exists(installed) else home)
+
+
+DOTNET = _dotnet()
 DATA = {
     "--db": os.path.join(CACHE, "data", "GameData.db"),
     "--ghosts": os.path.join(CACHE, "data", "ghost_pool.jsonl"),
@@ -132,7 +146,7 @@ class Bridge:
         self._stderr_path = os.path.join(CACHE, "bridge_stderr.log")
         self._stderr = open(self._stderr_path, "w", encoding="utf-8")
         self.proc = subprocess.Popen(sandbox_args("live-bridge", ["--hero", hero, "--split", split], db=db), cwd=RESEARCH, stdin=subprocess.PIPE,
-                                     stdout=subprocess.PIPE, stderr=self._stderr, text=True, bufsize=1)
+                                     stdout=subprocess.PIPE, stderr=self._stderr, text=True, encoding="utf-8", bufsize=1)
         line = self.proc.stdout.readline()
         if not line:
             self._stderr.flush()

@@ -14,6 +14,7 @@ import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import state_files  # noqa: E402
 import state_text  # noqa: E402
 
 STATE_DIR = os.path.dirname(state_text.STATE)
@@ -36,7 +37,7 @@ class Bridge:
             try:
                 with open(os.path.join(self.dir, "state.json"), encoding="utf-8") as f:
                     return json.load(f)
-            except (FileNotFoundError, json.JSONDecodeError):
+            except (FileNotFoundError, PermissionError, json.JSONDecodeError):  # Windows: denied while it is being replaced
                 if attempt == 4:
                     raise
                 time.sleep(0.1)
@@ -44,7 +45,7 @@ class Bridge:
     def seq(self) -> int:
         try:
             return self.state().get("seq", 0)
-        except (FileNotFoundError, json.JSONDecodeError):
+        except (FileNotFoundError, PermissionError, json.JSONDecodeError):
             return 0
 
     def wait_settled(self, after_seq: int, timeout: float = 20, quiet: float = 1.5) -> dict:
@@ -78,7 +79,7 @@ class Bridge:
         tmp = os.path.join(self.cmd_dir, command_id + ".tmp")
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump({"op": op, **fields}, f)
-        os.replace(tmp, os.path.join(self.cmd_dir, command_id + ".json"))
+        state_files.replace(tmp, os.path.join(self.cmd_dir, command_id + ".json"))
         # The plugin holds a move until the board is at rest (cards dealt, flipped and flown), up to 15 s.
         result = self._result(command_id, timeout + PLUGIN_HOLD)
         if result.get("status") != "sent":
@@ -118,7 +119,7 @@ class Bridge:
         tmp = os.path.join(self.cmd_dir, command_id + ".tmp")
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump({"op": op, **fields}, f)
-        os.replace(tmp, os.path.join(self.cmd_dir, command_id + ".json"))
+        state_files.replace(tmp, os.path.join(self.cmd_dir, command_id + ".json"))
         result = self._result(command_id, 20)
         if result.get("status") != "sent":
             raise RuntimeError(f"{op} failed: {result}")
@@ -187,7 +188,7 @@ class Pacer:
         try:
             with open(os.path.join(self.br.dir, "settled.json"), encoding="utf-8") as f:
                 return json.load(f)
-        except (FileNotFoundError, json.JSONDecodeError):
+        except (FileNotFoundError, PermissionError, json.JSONDecodeError):
             return {}
 
     def wait_still(self, hold: float = 0.3, timeout: float = 15) -> float:

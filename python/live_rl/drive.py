@@ -45,6 +45,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(HERE, "..", "bazaar_plugin"))
 import bridge as live  # noqa: E402
+import state_files  # noqa: E402
 import autoplay  # noqa: E402  (bazaar_ctl, state_text: BAZAAR_GAME picks the install)
 
 RUNS = os.path.join(live.CACHE, "runs")
@@ -57,7 +58,9 @@ ALLOWED_OPS = {"select_encounter", "select_item", "select_skill", "sell", "move"
 END = ("EndRunVictory", "EndRunDefeat")
 DECISIONS = {"encounter", "shop", "event_step", "event_offer", "levelup", "monster", "loot", "target"}
 TRAINED_GAMEDATA = "9b8adf4366512ce6b1fcba1e17aaf64e"  # .cache/live_2026-10-13/GameData.db, the trial's (19.2)
-CLIENT_CACHE = os.path.expanduser("~/Library/Application Support/com.TempoStorm.TheBazaar/prod/cache")
+CLIENT_CACHE = os.environ.get("BAZAAR_CLIENT_CACHE") or os.path.expanduser(
+    "~/AppData/LocalLow/Tempo Storm/The Bazaar/prod/cache" if os.name == "nt"
+    else "~/Library/Application Support/com.TempoStorm.TheBazaar/prod/cache")
 
 
 def md5(path):
@@ -251,6 +254,7 @@ class Driver:
         self._tried_choices = {}
         self._failed_choices = {}
         self._progress_hits = {}
+        self._not_mine = None
 
     def reset_run_tracking(self):
         self.failures = 0
@@ -299,7 +303,7 @@ class Driver:
         except Exception as error:  # the game or the plugin may be gone
             now = {"unreadable": str(error)}
         path = os.path.join(self.dir, name)
-        with open(path, "w") as f:
+        with open(path, "w", encoding="utf-8") as f:
             json.dump({"t": time.time(), **fields, "run_key": self.run_key, "memory": self.memory,
                        "last_decision_state": self.last_state, "state_now": now}, f, ensure_ascii=False)
         self.persist()
@@ -331,7 +335,7 @@ class Driver:
         try:
             with open(tmp, "w", encoding="utf-8") as f:
                 json.dump({"mode": mode, "updated_ms": int(time.time() * 1000), "source": "driver"}, f)
-            os.replace(tmp, path)
+            state_files.replace(tmp, path)
             self._mode_mtime = os.path.getmtime(path)
             self._cached_mode = mode
         except OSError:
@@ -344,11 +348,14 @@ class Driver:
             mt = os.path.getmtime(path)
             if mt != self._mode_mtime:
                 self._mode_mtime = mt
-                m = str(json.load(open(path, encoding="utf-8")).get("mode") or "").strip().lower()
+                with open(path, encoding="utf-8") as f:
+                    m = str(json.load(f).get("mode") or "").strip().lower()
                 if m in ("off", "advisor", "auto"):
                     self._cached_mode = m
         except OSError:
             pass
+        except ValueError:
+            self._mode_mtime = None  # caught half-written: read it again next time
         if self.args.dry_run and self._cached_mode == "auto":
             return "advisor"
         return self._cached_mode
@@ -361,7 +368,7 @@ class Driver:
                     open(auto_flag, "w").close()
             else:
                 if os.path.exists(auto_flag):
-                    os.remove(auto_flag)
+                    state_files.remove(auto_flag)
         except OSError:
             pass
 
@@ -398,7 +405,7 @@ class Driver:
         try:
             with open(tmp, "w", encoding="utf-8") as f:
                 json.dump(payload, f, ensure_ascii=False)
-            os.replace(tmp, path)
+            state_files.replace(tmp, path)
         except OSError:
             pass
 
@@ -406,7 +413,7 @@ class Driver:
         path = os.path.join(self.br.dir, "highlight.json")
         try:
             if os.path.exists(path):
-                os.remove(path)
+                state_files.remove(path)
         except OSError:
             pass
 
@@ -432,6 +439,38 @@ class Driver:
             raise SystemExit(f"refusing: this run is {actual_mode}, expected {self.want_mode}")
         if hero != "Vanessa":
             raise SystemExit(f"refusing: the hero is {hero}; the policy is Vanessa's")
+
+    def not_mine(self, s, phase):
+        """--hands-off: a run the policy cannot help with (another hero, the other mode) is no reason to stop. Says so in
+        the HUD, once per run in the window too, and never plays it: "auto" goes back to "advisor"."""
+        try:
+            self.check(s)
+        except SystemExit:
+            hero = (s.get("player") or {}).get("hero")
+            if hero != "Vanessa":
+                why = f"当前英雄 {hero}：只支持 Vanessa"
+            elif self.want_mode == "Unranked":
+                why = "这是排位局，当前按普通局启动"
+            else:
+                why = "这是普通局，当前按排位局启动"
+            if self._live_mode() == "auto":
+                self._write_mode("advisor")
+                self._sync_autoplay_flag("advisor")
+            self._write_highlight(phase=phase, status=why, ttl_ms=60000)
+            if why != self._not_mine:
+                self._not_mine = why
+                print(f"[提示] {why}，这一局不给建议。", flush=True)
+            return True
+        self._not_mine = None
+        return False
+
+    def wait_for_run(self):
+        """--hands-off: until the player has a run going. Presses nothing."""
+        if autoplay.in_run(self.bot):
+            return
+        print("[提示] 等待你在游戏里开始一局 Vanessa（插件不会替你点菜单）……", flush=True)
+        while not autoplay.in_run(self.bot):
+            time.sleep(1)
 
     # --- commands ------------------------------------------------------------------------
     def execute(self, commands, reason):
@@ -495,6 +534,9 @@ class Driver:
                 time.sleep(0.35)
                 return "idle"
             self.last_seq = s.get("seq")
+        if self.args.hands_off and self.not_mine(s, phase_str):
+            time.sleep(0.5)
+            return "idle"
         if page in autoplay.FIGHTS:
             if advising:
                 self._write_highlight(phase=phase_str, status="战斗中...", ttl_ms=15000)
@@ -683,7 +725,8 @@ class Driver:
         if not self.args.dry_run:
             # Through the end screens to the menu, then save states/actions/messages/results/toasts (and video if enabled).
             import game  # noqa: PLC0415 - tools/bazaar_plugin
-            autoplay.wait_for_menu(self.bot)
+            if not self.args.hands_off:
+                autoplay.wait_for_menu(self.bot)
             before = set(os.listdir(game.RECORDINGS)) if os.path.isdir(game.RECORDINGS) else set()
             game.save_recording()
             new = sorted(set(os.listdir(game.RECORDINGS)) - before)
@@ -757,6 +800,9 @@ def main():
     parser.add_argument("--seed", type=int, default=1, help="the bridge's seed (target board, sparring partners)")
     parser.add_argument("--take-over", action="store_true", help="play on a run that is already going")
     parser.add_argument("--advisor", action="store_true", help="start in advisor (highlight-only) mode; can switch to auto/off live in the in-game HUD")
+    parser.add_argument("--hands-off", action="store_true",
+                        help="with --advisor: never press a menu button or start a run; wait for the player's own runs, one "
+                             "after another, and only say so when a run is not one the policy can help with")
     parser.add_argument("--dry-run", action="store_true", help="strict read-only: decide and highlight, never send commands")
     parser.add_argument("--pace", choices=("human", "fast"), default="human",
                         help="human (default): wait for the screen to be still, think 1-3 s before a decision (up to 4 s on "
@@ -770,11 +816,15 @@ def main():
     parser.add_argument("--replay", help="offline: a recording folder (or states.jsonl); print the commands it would send")
     parser.add_argument("--limit", type=int, default=0, help="with --replay: stop after this many decision points")
     args = parser.parse_args()
+    if args.hands_off and not args.advisor:
+        parser.error("--hands-off goes with --advisor")
 
     db, digest = sim_gamedata(args.sim_gamedata)
     if args.replay:
         return replay(args, db)
     driver = Driver(args, db, digest)
+    if args.hands_off:
+        os.makedirs(driver.br.dir, exist_ok=True)  # the plugin makes it when the game first starts
     initial_mode = "advisor" if (args.dry_run or args.advisor) else "auto"
     flag_names = ("autoplay.flag", "no_video.flag") if args.no_video else ("autoplay.flag", "video.flag")
     flags = [os.path.join(driver.br.dir, name) for name in flag_names]
@@ -803,7 +853,10 @@ def main():
         for index in range(args.runs):
             driver.run_index = index
             driver.reset_run_tracking()
-            if going and index == 0:
+            if args.hands_off:
+                driver.wait_for_run()
+                driver.pending_take_over = True
+            elif going and index == 0:
                 driver.pending_take_over = True  # restored at the first page of the run (after Resume, if any)
             else:
                 if args.dry_run:

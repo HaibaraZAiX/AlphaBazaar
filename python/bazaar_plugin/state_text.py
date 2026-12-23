@@ -19,7 +19,9 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 CACHE = os.path.join(HERE, "..", "..", ".cache")
 # BAZAAR_GAME points every plugin tool at another install (the demo: .../common/The Bazaar Demo).
-GAME = os.environ.get("BAZAAR_GAME") or os.path.expanduser("~/Library/Application Support/Steam/steamapps/common/The Bazaar")
+DEFAULT_GAME = (r"C:\Program Files (x86)\Steam\steamapps\common\The Bazaar" if os.name == "nt"
+                else os.path.expanduser("~/Library/Application Support/Steam/steamapps/common/The Bazaar"))
+GAME = os.environ.get("BAZAAR_GAME") or DEFAULT_GAME
 STATE = os.path.join(GAME, "BepInEx", "bazaar_state", "state.json")
 
 PAGES = {

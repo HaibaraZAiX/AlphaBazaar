@@ -6,9 +6,11 @@
     <AssemblyName>BazaarStateDump</AssemblyName>
     <RootNamespace>BazaarStateDump</RootNamespace>
     <GenerateDocumentationFile>false</GenerateDocumentationFile>
+    <GameDir Condition="'$(GameDir)' == '' and '$(OS)' == 'Windows_NT'">C:/Program Files (x86)/Steam/steamapps/common/The Bazaar</GameDir>
     <GameDir Condition="'$(GameDir)' == ''">$(HOME)/Library/Application Support/Steam/steamapps/common/The Bazaar</GameDir>
-    <ManagedPath>$(GameDir)/TheBazaar.app/Contents/Resources/Data/Managed</ManagedPath>
-    <BepInExCore>$(GameDir)/BepInEx/core</BepInExCore>
+    <ManagedPath Condition="'$(ManagedPath)' == '' and '$(OS)' == 'Windows_NT'">$(GameDir)/TheBazaar_Data/Managed</ManagedPath>
+    <ManagedPath Condition="'$(ManagedPath)' == ''">$(GameDir)/TheBazaar.app/Contents/Resources/Data/Managed</ManagedPath>
+    <BepInExCore Condition="'$(BepInExCore)' == ''">$(GameDir)/BepInEx/core</BepInExCore>
   </PropertyGroup>
 
   <!-- Compile against the installed game and BepInEx; nothing is copied next to the plugin. -->

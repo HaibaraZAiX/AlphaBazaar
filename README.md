@@ -50,7 +50,8 @@
 │   ├── live_rl/             # 推理驱动（drive.py, bridge.py，原生支持 V4 与旧版 v0.1 权重）
 │   └── bazaar_plugin/       # 状态读写与节拍控制
 ├── runtime/                 # 最小推理模型代码（v4_policy.py / v4_card_tables.py 等）与配置
-└── scripts/                 # 一键编译安装与启动脚本（setup.sh, run_advisor.sh）
+├── docs/                    # Windows 安装教程
+└── scripts/                 # 一键编译安装与启动脚本（macOS：setup.sh, run_advisor.sh；Windows：setup.ps1, run_advisor.ps1）
 ```
 
 ---
@@ -82,6 +83,16 @@ chmod +x scripts/*.sh
 ./scripts/run_advisor.sh
 ```
 游戏左上角会出现可拖动的 **AlphaBazaar** 悬浮窗，默认处于 **「仅提示」** 模式：推荐动作会以呼吸感金黄光标出，你也可以随时在悬浮窗上切换 **`关闭` / `仅提示` / `自动打`**。
+
+---
+
+## 快速开始（Windows）/ Quick Start (Windows)
+
+1. 安装 [.NET 9 SDK](https://dotnet.microsoft.com/download/dotnet/9.0)、64 位 Python 3.10+，并给游戏装好 [BepInEx 5 (x64)](https://github.com/BepInEx/BepInEx/releases/tag/v5.4.23.5)。
+2. 退出游戏，双击 `setup_windows.bat`：自动查找 Steam 里的游戏、编译安装插件、下载 V4 权重并自检。
+3. 启动游戏，双击 `run_advisor_windows.bat`，用 Vanessa 开一局（默认「仅提示」，不会替你点菜单或开新局）。
+
+**从零开始的详细步骤、常见报错和卸载方法：[Windows 安装教程](./docs/INSTALL_WINDOWS.zh-CN.md)**
 
 ---
 

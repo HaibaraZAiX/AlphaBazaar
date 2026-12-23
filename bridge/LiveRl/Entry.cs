@@ -19,6 +19,9 @@ public static class Entry
         var dbPath = Arg(args, "--db") ?? throw new ArgumentException("--db GameData.db (the trial's 19.2 data)");
         if (Arg(args, "--vocab-db") is { } vocabDb) EnvServer.VocabDb = vocabDb;
         var protocol = Console.OpenStandardOutput();
+        // Redirected, the Windows console streams use the system's code page (GBK on a Chinese system), not UTF-8.
+        if (OperatingSystem.IsWindows())
+            Console.SetError(new StreamWriter(Console.OpenStandardError(), new System.Text.UTF8Encoding(false)) { AutoFlush = true });
         Console.SetOut(Console.Error);  // nothing but the protocol on stdout
         var gains = Arg(args, "--ghost-gains");
         if (gains != "none" && (gains ?? Program.CacheFile(Program.GhostGainsData, "gains.json")) is { } path)
