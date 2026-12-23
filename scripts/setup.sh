@@ -52,5 +52,7 @@ fi
 
 echo ""
 echo "Setup complete!"
-echo "Next: download the model weights bundle from GitHub Releases into runtime/model/ and runtime/placer/,"
-echo "restart The Bazaar, and run:  ./scripts/run_advisor.sh"
+if [ ! -f "$REPO_ROOT/runtime/model/model.pt" ]; then
+  echo "Next: download the model weights bundle from GitHub Releases and unpack it into runtime/ (see README)."
+fi
+echo "Restart The Bazaar so it loads the new plugin, then run:  ./scripts/run_advisor.sh"

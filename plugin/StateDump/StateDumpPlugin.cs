@@ -1441,40 +1441,66 @@ internal static class Highlight
 
     private static UnityEngine.Rect? CardScreenRect(string cardId)
     {
-        var (w, h) = (UnityEngine.Screen.width, UnityEngine.Screen.height);
         foreach (var controller in UnityEngine.Object.FindObjectsByType<CardController>(UnityEngine.FindObjectsSortMode.None))
         {
             if (!controller.isActiveAndEnabled || controller.CardData == null) continue;
             if (!string.Equals(controller.CardData.InstanceId.ToString(), cardId, StringComparison.Ordinal)) continue;
             var box = controller.BoxCollider ?? controller.GetComponentInChildren<UnityEngine.BoxCollider>(true);
-            UnityEngine.Camera? cam = null;
-            foreach (var c in UnityEngine.Camera.allCameras)
-                if (c.isActiveAndEnabled && (c.cullingMask & (1 << controller.gameObject.layer)) != 0 && (cam == null || c.depth > cam.depth))
-                    cam = c;
-            cam ??= UnityEngine.Camera.main;
-            if (box == null || cam == null) continue;
-            float x0 = float.MaxValue, y0 = float.MaxValue, x1 = float.MinValue, y1 = float.MinValue;
-            var half = box.size * 0.5f;
-            var behind = false;
-            for (var corner = 0; corner < 8; corner++)
-            {
-                var local = box.center + new UnityEngine.Vector3(
-                    (corner & 1) == 0 ? -half.x : half.x, (corner & 2) == 0 ? -half.y : half.y, (corner & 4) == 0 ? -half.z : half.z);
-                var pt = cam.WorldToScreenPoint(box.transform.TransformPoint(local));
-                if (pt.z <= 0) { behind = true; break; }
-                x0 = Math.Min(x0, pt.x); y0 = Math.Min(y0, pt.y);
-                x1 = Math.Max(x1, pt.x); y1 = Math.Max(y1, pt.y);
-            }
-            if (behind || x1 - x0 < 8 || y1 - y0 < 8) continue;
-            var rx = Math.Max(0f, x0);
-            var ry = Math.Max(0f, y0);
-            return new UnityEngine.Rect(rx, ry, Math.Min(w, x1) - rx, Math.Min(h, y1) - ry);
+            if (box == null) continue;
+            var rect = ProjectBox(box.transform, box.center, box.size, controller.gameObject.layer);
+            if (rect != null) return rect;
         }
         return null;
     }
 
+    /// <summary>Screen rect of a box in the 3D scene; the box is in space's local coordinates, or the world's when null.</summary>
+    private static UnityEngine.Rect? ProjectBox(UnityEngine.Transform? space, UnityEngine.Vector3 center, UnityEngine.Vector3 size, int layer)
+    {
+        UnityEngine.Camera? cam = null;
+        foreach (var c in UnityEngine.Camera.allCameras)
+            if (c.isActiveAndEnabled && (c.cullingMask & (1 << layer)) != 0 && (cam == null || c.depth > cam.depth))
+                cam = c;
+        cam ??= UnityEngine.Camera.main;
+        if (cam == null) return null;
+        float x0 = float.MaxValue, y0 = float.MaxValue, x1 = float.MinValue, y1 = float.MinValue;
+        var half = size * 0.5f;
+        for (var corner = 0; corner < 8; corner++)
+        {
+            var at = center + new UnityEngine.Vector3(
+                (corner & 1) == 0 ? -half.x : half.x, (corner & 2) == 0 ? -half.y : half.y, (corner & 4) == 0 ? -half.z : half.z);
+            var pt = cam.WorldToScreenPoint(space != null ? space.TransformPoint(at) : at);
+            if (pt.z <= 0) return null;
+            x0 = Math.Min(x0, pt.x); y0 = Math.Min(y0, pt.y);
+            x1 = Math.Max(x1, pt.x); y1 = Math.Max(y1, pt.y);
+        }
+        if (x1 - x0 < 8 || y1 - y0 < 8) return null;
+        var rx = Math.Max(0f, x0);
+        var ry = Math.Max(0f, y0);
+        return new UnityEngine.Rect(rx, ry, Math.Min(UnityEngine.Screen.width, x1) - rx, Math.Min(UnityEngine.Screen.height, y1) - ry);
+    }
+
+    /// <summary>The board's own reroll and exit buttons: 3D models without a text label, so they are found by type.</summary>
+    private static UnityEngine.Rect? BoardButtonRect(BoardButton button)
+    {
+        if (!button.IsInteractable) return null;
+        var collider = button.GetComponentInChildren<UnityEngine.Collider>();
+        if (collider is UnityEngine.BoxCollider box)
+            return ProjectBox(box.transform, box.center, box.size, box.gameObject.layer);
+        if (collider != null)
+            return ProjectBox(null, collider.bounds.center, collider.bounds.size, collider.gameObject.layer);
+        var mesh = button.GetComponentInChildren<UnityEngine.MeshRenderer>();
+        return mesh != null ? ProjectBox(null, mesh.bounds.center, mesh.bounds.size, mesh.gameObject.layer) : null;
+    }
+
     private static UnityEngine.Rect? ButtonScreenRect(string buttonKey)
     {
+        BoardButton? board = buttonKey switch
+        {
+            "Reroll" => UnityEngine.Object.FindAnyObjectByType<RerollButton>(),
+            "Exit" => UnityEngine.Object.FindAnyObjectByType<ExitButton>(),
+            _ => null,
+        };
+        if (board != null) return BoardButtonRect(board);
         var (w, h) = (UnityEngine.Screen.width, UnityEngine.Screen.height);
         var aliases = buttonKey.ToLowerInvariant() switch
         {

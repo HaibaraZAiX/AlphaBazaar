@@ -4,6 +4,8 @@
 >
 > **最新更新：`v4.0`（V4 28M 架构重构版）** —— 单主干 Pre-LN Entity-Transformer（8 层 / 512 维 / 8 头 / 27.67M），原生内置卖战利品挪最左目标、无 ID 卡牌 AST 编码、动态遭遇池扩至 `PK=48` 并修复旧模拟器遭遇池泄漏 Bug。
 >
+> **2026-12-23 插件更新（权重不变，仍用 `v4.0`）**：新增 Windows 支持；适配当前游戏版本；刷新 / 离开按钮补上黄光；卖战利品前先用黄光标出要挪到最左的牌；停留再久黄光也不会消失；「仅提示」不再替你点菜单或开新局。**老用户需要重新运行一次安装脚本**，见下方「更新」。
+>
 > **AlphaBazaar** is a local CPU-only Reinforcement Learning plugin for *The Bazaar* (Vanessa specialist), featuring a **draggable dark-gold in-game HUD**, **golden glow highlights** on recommended cards/buttons, and live **Off / Advisor / Auto** mode switching.
 
 ---
@@ -25,7 +27,7 @@
 
 ## 核心特性 / Features
 
-- **黄光军师模式（默认推荐 / Advisor Mode）**：AI 实时读取当前商店、事件、升级与阵容局面，在推荐选中的卡牌或按钮（买 / 卖 / 刷新 / 离开 / 商人 / 野怪等）上叠加呼吸感金黄色外发光框；卖出给最左侧永久加属性的战利品时，悬浮窗会同步提示应先挪至最左的目标核心，由你自己手动点击，安全无侵入。
+- **黄光军师模式（默认推荐 / Advisor Mode）**：AI 实时读取当前商店、事件、升级与阵容局面，在推荐选中的卡牌或按钮（买 / 卖 / 刷新 / 离开 / 商人 / 野怪等）上叠加呼吸感金黄色外发光框；卖出给最左侧永久加属性的战利品时，黄光会先亮在应挪至最左的目标上，挪好后再亮要卖的牌，由你自己手动点击。
 - **游戏内小悬浮窗（In-Game HUD）**：黑金半透明游戏内悬浮窗，可自由拖动、一键折叠：
   - 实时显示 **Top 1–3 推荐动作与置信度进度条**、当前阶段与胜场估值；
   - 顶部三档按钮实时切换：**`关闭`** / **`仅提示`** / **`自动打`**，无需重启脚本。
@@ -78,11 +80,23 @@ chmod +x scripts/*.sh
 - `runtime/data/{vocab_19_2.db, ghost_pool.jsonl}`
 
 ### 4. 启动游戏并开启黄光军师
-重启 *The Bazaar* 进入一局 Vanessa 后运行：
+重启 *The Bazaar*，运行下面的命令，再用 Vanessa 开一局普通局（已经在局里也可以）：
 ```bash
 ./scripts/run_advisor.sh
 ```
-游戏左上角会出现可拖动的 **AlphaBazaar** 悬浮窗，默认处于 **「仅提示」** 模式：推荐动作会以呼吸感金黄光标出，你也可以随时在悬浮窗上切换 **`关闭` / `仅提示` / `自动打`**。
+脚本不会替你点菜单，也不会替你开新局。打排位局时用 `./scripts/run_advisor.sh --mode ranked` 启动，否则不给建议。
+
+游戏左上角会出现可拖动的 **AlphaBazaar** 悬浮窗，默认处于 **「仅提示」** 模式：推荐动作会以呼吸感金黄光标出，你也可以随时在悬浮窗上切换 **`关闭` / `仅提示` / `自动打`**（「自动打」会替你操作，有封号风险，见上方免责声明）。
+
+### 5. 更新
+游戏更新后，或者本仓库更新后：停掉脚本（`Ctrl+C`）并退出游戏，然后运行：
+```bash
+git pull
+./scripts/setup.sh
+```
+权重不用重新下载。如果当初是下载 ZIP 而不是 `git clone`，就下载新的 ZIP，把旧文件夹 `runtime/` 里的权重复制过去，再运行 `./scripts/setup.sh`。
+
+> 2026-12-23 的更新在 Windows 11 实机测试过。macOS 用的是同一套插件和推理代码，但还没有在 Mac 上实机验证，遇到问题请提 [issue](https://github.com/dgyzmyx649/AlphaBazaar/issues)。
 
 ---
 

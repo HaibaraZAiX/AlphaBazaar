@@ -400,6 +400,10 @@ class Driver:
             "sell_target": sell_target,
             "top": top or [],
         }
+        self._put_highlight(payload)
+
+    def _put_highlight(self, payload):
+        self._shown = payload
         path = os.path.join(self.br.dir, "highlight.json")
         tmp = path + ".tmp"
         try:
@@ -409,7 +413,15 @@ class Driver:
         except OSError:
             pass
 
+    def _keep_highlight(self):
+        """The page has not changed: renew the advice before it expires, for a player who takes longer than ttl_ms."""
+        shown = getattr(self, "_shown", None)
+        now = int(time.time() * 1000)
+        if shown and now - shown["t"] > shown["ttl_ms"] / 2:
+            self._put_highlight({**shown, "t": now})
+
     def _clear_highlight(self):
+        self._shown = None
         path = os.path.join(self.br.dir, "highlight.json")
         try:
             if os.path.exists(path):
@@ -513,10 +525,12 @@ class Driver:
         self._sync_autoplay_flag(mode)
         if mode == "off":
             self._clear_highlight()
+            self.last_seq = None  # back to advisor on the same page: advise again
             time.sleep(0.5)
             return "idle"
         advising = mode == "advisor"
         if not advising:
+            self.last_seq = None
             # Decide on the page once the client has settled (shorter hold in fast mode; avoids acting mid-animation).
             self.pacer.wait_still(hold=0.3 if self.pacer.pace == "human" else 0.15)
         s = self.br.state()
@@ -531,6 +545,7 @@ class Driver:
         if advising:
             # Advisor mode: decide once per new snapshot; the player clicks manually.
             if s.get("seq") == self.last_seq:
+                self._keep_highlight()
                 time.sleep(0.35)
                 return "idle"
             self.last_seq = s.get("seq")
@@ -567,6 +582,7 @@ class Driver:
             if advising:
                 index = ranked[0]
                 sell_hint = None
+                move_first = None  # the card to drag leftmost before selling: glows instead of the card to sell
                 if options[index]["op"] == "sell" and self.bridge.header.get("S"):
                     st = self.bridge.ask("sell-target-decide", s, self.memory, id=options[index]["id"])
                     if st.get("kind") == "sell_target" and st.get("options"):
@@ -574,9 +590,15 @@ class Driver:
                         st_opts = st["options"]
                         st_scores = [float(st_p[o["record_index"]]) if o["record_index"] >= 0 else -1.0 for o in st_opts]
                         st_idx = max(range(len(st_opts)), key=lambda i: st_scores[i])
-                        sell_hint = f"{st_opts[st_idx]['label']} ({st_scores[st_idx] * 100:.0f}%)"
+                        name = st_opts[st_idx]["label"].replace("sell_target ", "", 1).replace(" (leftmost)", "")
+                        if st_idx == 0:  # option 0 is the current leftmost
+                            sell_hint = f"{name}（已在最左，直接卖）"
+                        else:
+                            sell_hint = f"{name} ({st_scores[st_idx] * 100:.0f}%)"
+                            move_first = {"op": "move", "id": st_opts[st_idx]["id"], "label": f"先挪到最左：{name}"}
                 top_rows = [{"label": options[i]["label"], "prob": round(max(0.0, scores[i]), 4), "chosen": i == index} for i in top]
-                self._write_highlight(options[index], prob=scores[index], ttl_ms=60000, top=top_rows,
+                self._write_highlight(move_first or options[index], prob=None if move_first else scores[index],
+                                      ttl_ms=60000, top=top_rows,
                                       phase=phase_str, value=value, status="推荐动作", sell_target=sell_hint)
                 self.log({**base, "options": [o["label"] for o in options], "chosen": options[index]["label"],
                           "top3": [(options[i]["label"], round(scores[i], 4)) for i in top], "value": round(value, 3)})
