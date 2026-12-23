@@ -54,6 +54,44 @@ internal static class ParameterChecks
             => new() { Target = new TTargetCardSelf(), AttributeType = type,
                 Operation = EAttributeModifierOperation.Add, Value = new TFixedValue { Value = amount },
                 Duration = ms is { } time ? new TCombatDuration { DurationInMs = time } : null };
+        foreach (var (name, index, threshold, attribute, reward) in new[]
+        {
+            ("Jabalian Totem", 0, 1, ECardAttributeType.HealAmount, 0),
+            ("Jabalian Totem", 1, 1, ECardAttributeType.ShieldApplyAmount, 0),
+            ("Frost Totem", 1, 4, ECardAttributeType.ChargeAmount, 1000),
+        })
+        {
+            var f = Fight(300);
+            var item = Card(f.Player, name, 0);
+            var counter = item.QuestEntries[index].AttributeType;
+            item.Override(counter, threshold - 1);
+            Execute(f.Engine, item, Gain(attribute, 7));
+            Check(item.GetAttributeValue(attribute) is null, $"{name} rejects undefined {attribute} before quest");
+            item.Override(counter, threshold);
+            var unlocked = item.GetAttributeValue(attribute);
+            Execute(f.Engine, item, Gain(attribute, 7));
+            Check(unlocked == reward && item.GetAttributeValue(attribute) == reward + 7,
+                $"{name} accepts {attribute} on unlocked reward {reward}, got {item.GetAttributeValue(attribute)}");
+        }
+        foreach (var remaining in new[] { 0, 2 })
+        {
+            var gun = Card(Side(ECombatantId.Player), "Revolver", 0);
+            foreach (var kind in new EEnchantmentType?[] { EEnchantmentType.Heavy, EEnchantmentType.Icy, null })
+            {
+                gun.Ammo = remaining;
+                gun.Reenchant(kind);
+                Check(gun.Ammo == remaining, $"Revolver keeps {remaining} rounds on change to {kind?.ToString() ?? "none"}, got {gun.Ammo}");
+            }
+        }
+        foreach (var duration in new[] { 500, 2000 })
+        {
+            var f = Fight(1200);
+            var host = Card(f.Player, "Throwing Knives", 0);
+            host.Override(ECardAttributeType.CooldownMax, 30000);
+            RunWithStart(f.Engine, host, Gain(ECardAttributeType.CooldownDisabled, 1, duration));
+            Check(host.CooldownProgressMs == Math.Max(0, 1200 - duration),
+                $"CooldownDisabled pauses natural progress for {duration}ms, got {host.CooldownProgressMs}ms");
+        }
         var food = repo.Items.Values.First(c => c.Size == ECardSize.Small && c.Tags.Contains(ECardTag.Food)).InternalName;
         foreach (var name in new[] { "Harpoon", "Singularity", "Disintegration Ray", "Eye of the Colossus",
             "Wrecking Ball", "Oblivion Cannon", "Oblivion Core", "Rex Spex", "Dilly", "LavaRoller",

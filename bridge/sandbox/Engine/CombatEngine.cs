@@ -1200,6 +1200,8 @@ public sealed class CombatEngine
                 continue;
             }
 
+            // Only natural progress pauses. Haste, slow and freeze still tick above.
+            if (card.GetAttributeValue(ECardAttributeType.CooldownDisabled) > 0) continue;
             var cooldownMax = EffectiveCooldown(card, _rules.FrameMs);
             var rate = _rules.FrameMs;
             if (haste > 0) rate *= 2;

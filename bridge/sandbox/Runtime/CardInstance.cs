@@ -187,6 +187,8 @@ public sealed class CardInstance : ICard, ISocketable, IEnchantable
     public void Reenchant(EEnchantmentType? enchantment)
     {
         if (Enchantment == enchantment) return;
+        var hadAmmo = HasAmmoAttribute;
+        var remaining = Ammo;
         Enchantment = enchantment;
 
         BaseAttributes.Clear();
@@ -206,6 +208,8 @@ public sealed class CardInstance : ICard, ISocketable, IEnchantable
         }
         ResetTagsToBase();
         ResyncAmmo();
+        // An enchantment change alone should not refill an existing magazine.
+        if (hadAmmo && HasAmmoAttribute) Ammo = Math.Min(remaining, Math.Max(0, Ammo));
     }
 
     /// <summary>Adds to whatever the card already has, rather than replacing it.</summary>

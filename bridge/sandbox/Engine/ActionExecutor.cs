@@ -781,7 +781,8 @@ public static partial class ActionExecutor
                                             ECardAttributeType attribute)
     {
         if (!AmountAttributesRequiringDefinition.Contains(attribute)) return true;
-        return target.KnownAttributes.Contains(attribute);
+        // A completed quest can define an amount, including zero, outside the printed stats.
+        return target.Holds(attribute);
     }
 
     // Generic applicability counters
