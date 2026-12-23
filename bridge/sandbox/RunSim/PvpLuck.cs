@@ -9,8 +9,8 @@ namespace BazaarSandbox.RunSim;
 /// and q is unbiased; the closer Gap is to the true cost, the more of the luck it removes.</summary>
 public sealed class PvpLuck
 {
-    public const double P = 0.5;
-    private const int Days = 40;
+    public const double P = 0.5;  // [ORIGIN: HEURISTIC_PRIOR — neutral 50% coin-flip baseline when adaptive PvP luck is off]
+    private const int Days = 40;  // [ORIGIN: DERIVED — DP horizon strictly exceeding RunConfig.MaxDays (25)]
     private readonly int _victories, _fatesAt, _afterFates, _lossPerDay, _maxPrestige;
     private readonly double _winWeight, _tenBonus;
     private readonly double[,,,] _v;  // [day 1..Days+1, prestige 0..max, wins 0..victories-1, fates 0/1]

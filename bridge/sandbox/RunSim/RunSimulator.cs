@@ -541,6 +541,8 @@ public sealed partial class RunSimulator
     /// WithheldUntilDay (exclusive; int.MaxValue = the whole run). Null (the default) is the run as before.</summary>
     public HashSet<Guid>? Withheld { get; set; }
     public int WithheldUntilDay { get; set; } = int.MaxValue;
+    /// <summary>When true, Observe() sets ActiveWithheld=null so EncounterPools is unfiltered while IsWithheld() still blocks all gameplay draws.</summary>
+    public bool WithholdBlindPool { get; set; } = false;
     /// <summary>Acquisitions refused because the card was withheld (should stay 0: offers are filtered first).</summary>
     internal static int WithheldLeaks;
     private bool IsWithheld(Guid id) => Withheld is { } w && _day < WithheldUntilDay && w.Contains(id);
@@ -553,6 +555,222 @@ public sealed partial class RunSimulator
     /// order (option 0 = today's leftmost, so answering 0 is the run as before). The chosen item is laid out first
     /// for that sale only (live: drag it leftmost, sell, Arrange). Off keeps the rule.</summary>
     public bool PolicySellTargets { get; set; }
+
+    /// <summary>env-server --sell-opt-ent: attach exact Enchantment and BoundHeld on every "sell" DecisionOption.</summary>
+    public bool SellOptEnt { get; set; }
+
+    /// <summary>env-server --window-buys: expose sell-feasible window offers as shop "buy" options with atomic staged liquidation.</summary>
+    public bool WindowBuys { get; set; }
+
+    /// <summary>env-server --post-buy-place: invoke PlaceByProvider(allowRebalanceFallback: false) after successful shop Acquire().</summary>
+    public bool PostBuyPlace { get; set; }
+
+    /// <summary>Monotonically allocated per-run Held.Uid counter; starts at 1 per run.</summary>
+    private int _nextHeldUid = 1;
+
+    /// <summary>Current 1-based run day.</summary>
+    public int Day => _day;
+
+    /// <summary>env-server --rl-clean-targets: keeps _target/_targetOrder empty while preserving exact legacy Retarget() _rng stream consumption,
+    /// and sorts PickTargets options deterministically by physical (isStash, slotIndex) instead of heuristic Score().</summary>
+    public bool RlCleanTargets { get; set; } = false;
+
+    /// <summary>Current size of heuristic ghost _target set (must be 0 whenever RlCleanTargets is true).</summary>
+    public int TargetCount => _target.Count;
+
+    /// <summary>True while replaying a deterministic opcode 1/2/3 prefix in EnvServer; suppresses telemetry double-counting.</summary>
+    public bool InPrefixReplay { get; set; } = false;
+
+    /// <summary>env-server --sparring-post-trigger: dispatch PvP EncounterSelected trigger before BeforeFight() and Strength()
+    /// without double-dispatching before Fight().</summary>
+    public bool SparringPostTrigger { get; set; } = false;
+
+    private static readonly object PvpSparringStatLock = new();
+    private static double _pvpWonMinusSparringSum;
+    private static long _pvpFightCount;
+
+    private static void RecordPvpSparringDiff(double diff)
+    {
+        lock (PvpSparringStatLock)
+        {
+            _pvpWonMinusSparringSum += diff;
+            _pvpFightCount++;
+        }
+    }
+
+    public static (double Sum, long Count) GetPvpSparringStats()
+    {
+        lock (PvpSparringStatLock)
+            return (_pvpWonMinusSparringSum, _pvpFightCount);
+    }
+
+    /// <summary>Per-run sum of (pvp_won - sparring_win_rate) over PvP fights with TrackPotential active.</summary>
+    public double SlotPvpWonMinusSparringSum { get; private set; }
+    /// <summary>Per-run count of PvP fights with TrackPotential active and sparring fights > 0.</summary>
+    public int SlotPvpFightCount { get; private set; }
+
+    /// <summary>env-server --no-same-visit-resell: suppress shop "sell" options for items in _boughtThisVisit where !HasSellTrigger(Card).</summary>
+    public bool NoSameVisitResell { get; set; } = false;
+
+    /// <summary>Inclusive lower day bound for Commit-Start harvesting/replay [ORIGIN: HEURISTIC_PRIOR — midgame pivot window, configurable via --commit-days].</summary>
+    public int CommitDayMin { get; set; } = 3;
+
+    /// <summary>Inclusive upper day bound for Commit-Start harvesting/replay [ORIGIN: HEURISTIC_PRIOR — midgame pivot window, configurable via --commit-days].</summary>
+    public int CommitDayMax { get; set; } = 7;
+
+    /// <summary>Opt-in --commit-require-loss: when true, restrict Commit-Start harvesting/replay to _losses >= 1 (default false allows undefeated runs).</summary>
+    public bool CommitRequireLoss { get; set; } = false;
+
+    /// <summary>True iff CommitUid was placed onto _board immediately after step-0 root buy.</summary>
+    public bool CommitT1Fielded { get; private set; }
+
+    /// <summary>Optional counter callback invoked when CommitUid is fielded on _board immediately after step-0 root buy.</summary>
+    public Action? OnCommitT1Fielded { get; set; }
+
+    /// <summary>Returns true iff card has SoldOnPurchase or a self-targeted OnCardSold trigger (card-name-agnostic DB check).</summary>
+    public bool HasSellTrigger(RunData.CardMeta card)
+        => _data.SoldOnPurchase.ContainsKey(card.Id) || _data.SelfSellTriggerCards.Contains(card.Id);
+
+    /// <summary>Commit-Start held instance Uid (> 0 after step-0 root buy on a Commit-Start episode; 0 otherwise). Persisted in RunDaySnapshot.</summary>
+    public int CommitUid { get; set; } = 0;
+
+    /// <summary>Exclusive day bound for CommitUid sell-masking: sell is blocked while CommitUid > 0 and _day < CommitUntilDay. Persisted in RunDaySnapshot.</summary>
+    public int CommitUntilDay { get; set; } = 0;
+
+    /// <summary>Legal encoded option index for Commit-Start step-0 forced root buy (>= 0 ONLY on step t=0 before buy; -1 otherwise).</summary>
+    public int CommitRootAction { get; private set; } = -1;
+
+    /// <summary>True iff CommitUid > 0 and _day < CommitUntilDay.</summary>
+    public bool CommitActive => CommitUid > 0 && _day < CommitUntilDay;
+
+    /// <summary>True iff CommitUid > 0 and item with Uid == CommitUid remained held past CommitUntilDay (day > CommitUntilDay or run ended on day >= CommitUntilDay).</summary>
+    public bool CommitKeptPastHold { get; private set; }
+
+    private bool IsCommitLocked(Held h) => CommitUid > 0 && _day < CommitUntilDay && h.Uid == CommitUid;
+
+    private bool HasHeldUid(int uid) => uid > 0 && (_board.Any(h => h.Uid == uid) || _stash.Any(h => h.Uid == uid));
+
+    /// <summary>StartType index assigned to Commit-Start episodes ("commit" when --commit-start-share > 0).</summary>
+    public const int CommitStartType = 10;
+
+    /// <summary>One intra-day action step captured for Commit-Start prefix verification.</summary>
+    public readonly record struct CommitPrefixStep(int Action, string Kind, int OptionCount);
+
+    internal sealed class CommitBootstrapAbortedException : Exception
+    {
+        public CommitBootstrapAbortedException(string message) : base(message) { }
+    }
+
+    private sealed class CommitBootstrapState
+    {
+        public required CommitPrefixStep[] PrefixSteps;
+        public int PrefixCursor;
+        public required int OfferIdx;
+        public required Guid CardId;
+        public required string Tier;
+        public required int HoldDays;
+        public required int FutureSeed;
+    }
+
+    private sealed class CommitRootPendingState
+    {
+        public required Offer RawOffer;
+        public required Guid CardId;
+        public required string Tier;
+        public required int HoldDays;
+        public required int FutureSeed;
+        public required int RootAction;
+    }
+
+    private CommitBootstrapState? _commitBootstrap;
+    private CommitRootPendingState? _commitRootPending;
+    private readonly List<CommitPrefixStep> _dayCommitSteps = new();
+
+    /// <summary>True while replaying intra-day prefix / preparing pre-buy root step prior to policy control.</summary>
+    public bool CommitBootstrapPending => _commitBootstrap is not null;
+
+    /// <summary>Callback invoked on qualifying Day CommitDayMin..CommitDayMax (default 3..7, configurable via --commit-days) non-commit shops in training runs: (daySnapBytes, prefixSteps, day, offerIdx, cardId, tier, price).</summary>
+    public Action<byte[], CommitPrefixStep[], int, int, Guid, string, int>? OnQualifyingCommitShop { get; set; }
+
+    /// <summary>Isolated index picker [0, count) for qualifying Commit-Start offers; never touches gameplay _rng.</summary>
+    public Func<int, int>? CommitOfferPicker { get; set; }
+
+    /// <summary>Optional counter callback invoked whenever a Commit-Start candidate fails immediate board-fieldability check.</summary>
+    public Action? OnCommitFieldReject { get; set; }
+
+    /// <summary>Arm Commit-Start bootstrap on a RunDaySnapshot-restored simulator. Preconditions: prefixSteps.Length <= 500, holdDays in [1, 5], offerIdx >= 0, cardId != Empty.</summary>
+    public void ArmCommitBootstrap(CommitPrefixStep[] prefixSteps, int offerIdx, Guid cardId, string tier, int holdDays, int futureSeed)
+    {
+        if (prefixSteps is null) throw new ArgumentNullException(nameof(prefixSteps));
+        if (prefixSteps.Length > 500)
+            throw new ArgumentOutOfRangeException(nameof(prefixSteps), $"Commit-Start prefix length {prefixSteps.Length} exceeds bound 500");
+        if (offerIdx < 0) throw new ArgumentOutOfRangeException(nameof(offerIdx));
+        if (cardId == Guid.Empty) throw new ArgumentException("ArmCommitBootstrap: empty cardId");
+        if (holdDays < 1 || holdDays > 5) throw new ArgumentOutOfRangeException(nameof(holdDays));
+        _commitBootstrap = new CommitBootstrapState
+        {
+            PrefixSteps = prefixSteps,
+            PrefixCursor = 0,
+            OfferIdx = offerIdx,
+            CardId = cardId,
+            Tier = tier,
+            HoldDays = holdDays,
+            FutureSeed = futureSeed,
+        };
+    }
+
+    /// <summary>Consumes next encoded prefix step during Commit-Start bootstrap; returns false when bootstrap is not active.
+    /// Throws CommitBootstrapAbortedException if prefix is exhausted before target shop or if (Kind, OptionCount, Action) diverges.</summary>
+    public bool TryConsumeCommitPrefixAction(Decision decision, out int resolvedAction)
+    {
+        if (_commitBootstrap is not { } cb)
+        {
+            resolvedAction = -1;
+            return false;
+        }
+        if (cb.PrefixCursor >= cb.PrefixSteps.Length)
+            throw new CommitBootstrapAbortedException(
+                $"Commit-Start bootstrap prefix exhausted (len={cb.PrefixSteps.Length}) at decision kind={decision.Kind} without reaching target shop");
+        var step = cb.PrefixSteps[cb.PrefixCursor++];
+        if (step.Kind != decision.Kind || step.OptionCount != decision.Options.Count
+            || step.Action < 0 || step.Action >= Math.Min(EnvServer.O, decision.Options.Count))
+            throw new CommitBootstrapAbortedException(
+                $"Commit-Start bootstrap prefix divergence at cursor={cb.PrefixCursor - 1}/{cb.PrefixSteps.Length}: expected ({step.Kind}, n={step.OptionCount}, a={step.Action}), got ({decision.Kind}, n={decision.Options.Count})");
+        resolvedAction = EnvServer.FromRecordIndex(decision.Options.Count, step.Action);
+        return true;
+    }
+
+    /// <summary>Inject items into free _stash cells without mutating board or RNG; throws on unknown card, bad tier, or insufficient StashFree.</summary>
+    public void InjectIntoStash(IReadOnlyList<(Guid CardId, string Tier)> items)
+    {
+        if (items.Count == 0) return;
+        var resolved = new List<Held>(items.Count);
+        var needCells = 0;
+        foreach (var (cardId, tier) in items)
+        {
+            if (!_data.Cards.TryGetValue(cardId, out var card))
+                throw new ArgumentException($"InjectIntoStash: unknown card GUID {cardId}");
+            if (card.Type != "Item")
+                throw new ArgumentException($"InjectIntoStash: card {card.Name} ({cardId}) has Type={card.Type}, expected Item");
+            if (!card.HasTier(tier))
+                throw new ArgumentException($"InjectIntoStash: card {card.Name} ({cardId}) does not support tier {tier}");
+            var h = new Held { Card = card, Tier = tier };
+            needCells += h.Cells;
+            resolved.Add(h);
+        }
+        if (needCells > StashFree)
+            throw new InvalidOperationException($"InjectIntoStash: need {needCells} free stash cells, have {StashFree}");
+        foreach (var h in resolved)
+        {
+            h.Uid = _nextHeldUid++;
+            _stash.Add(h);
+        }
+    }
+
+    /// <summary>Process-wide counters for --window-buys staged liquidation outcomes.</summary>
+    internal static int WindowBuyAcquired, WindowBuyCancelled, WindowBuyDynamicAborts, WindowBuySkippedMissingStaged;
+
+    private const int WindowBuyMaxSells = 4;
     private Held? _leftmostOverride;
     private List<Held>? _sellCandidates;
     private List<(Held Held, int Socket)>? _saleLayout;
@@ -570,6 +788,18 @@ public sealed partial class RunSimulator
     /// SplitMix64 of the run seed, so across seeds they stay independent and unbiased. Off (the default) is the run as
     /// before, draw for draw.</summary>
     public bool Crn { get; init; }
+
+    /// <summary>Opt-in full common random numbers (env-server --full-crn): implies Crn and additionally reseeds
+    /// per-hour _rng/_spawn/_seedCounter and uses dedicated position-keyed RNG streams for Encounter offers,
+    /// MonsterPick, Loot, LevelUpOffers, and Sparring selection so diverging in hour h never desynchronizes
+    /// hour h+1 or day d+1. Off (the default) leaves --crn and legacy runs untouched.</summary>
+    public bool FullCrn { get; init; }
+
+    /// <summary>Opt-in daily empty-stack snapshot capture (set when EnvServer runs with --replay --full-crn).
+    /// Non-replay runs keep this false for zero daily snapshot overhead.</summary>
+    public bool CaptureSnapshots { get; init; }
+
+    private bool UseCrn => Crn || FullCrn;
 
     /// <summary>Crn: the merchant visit of this hour (0, 1... if one hour opens several), for the shop stream's key.</summary>
     private (int Day, int Hour, int Visit) _shopVisit = (-1, -1, -1);
@@ -590,7 +820,7 @@ public sealed partial class RunSimulator
     /// and the run's Random and fight count are not touched. Without, exactly as it always dealt.</summary>
     private List<Offer> Deal(RunData.Merchant merchant, HashSet<Guid> shown, int visit, int deal)
     {
-        if (!Crn) return Dealt(merchant, OnSale(merchant, Stock(merchant.SpawnContext, shown, merchant: true)));
+        if (!UseCrn) return Dealt(merchant, OnSale(merchant, Stock(merchant.SpawnContext, shown, merchant: true)));
         var key = (((long)_day * 100 + _hour) * 100 + visit) * 1000 + deal;
         var rng = new Random(Seeds.Of(_runSeed, Seeds.Stream.Shop, key));
         var offers = OnSale(merchant, Stock(merchant.SpawnContext, shown, merchant: true, spawn: new SpawnQuery(_data, rng)), rng);
@@ -659,6 +889,9 @@ public sealed partial class RunSimulator
     /// changed exactly the intended candidate.</summary>
     private void PolicySell(Held sold, Func<Decision>? nextDecision = null)
     {
+        if (IsCommitLocked(sold))
+            throw new InvalidOperationException(
+                $"PolicySell called on commit-locked item {sold.Card.Name} (uid={sold.Uid}, day={_day}, until={CommitUntilDay})");
         _sellCandidates = null;
         _saleLayout = null;
         _saleNextDecision = nextDecision;
@@ -684,15 +917,39 @@ public sealed partial class RunSimulator
         }
     }
 
-    /// <summary>F3: up to count of the candidates, picked one at a time by the policy (options in
-    /// the bot's Score order, so the rule's pick is the first).</summary>
+    /// <summary>F3: up to count of the candidates, picked one at a time by the policy.
+    /// When RlCleanTargets is true, candidates are sorted deterministically by physical (zone, slotIndex):
+    /// fighting board left-to-right by Arrange() socket, unplaced board items by _board index, stash by _stash index, skills by _skills index.
+    /// Otherwise sorted descending by heuristic Score() for legacy parity.</summary>
     private List<Held> PickTargets(Func<List<Held>> candidates, int count)
     {
         var picked = new List<Held>();
         while (picked.Count < count)
         {
             // Listed again before each pick: a person may have moved items between board and stash meanwhile (Reask).
-            var left = candidates().Where(h => !picked.Contains(h)).OrderByDescending(Score).ToList();
+            List<Held> left;
+            if (RlCleanTargets)
+            {
+                var layout = Arrange();
+                var socketByHeld = new Dictionary<Held, int>(layout.Count, ReferenceEqualityComparer.Instance);
+                foreach (var (h, sock) in layout) socketByHeld[h] = sock;
+                (int Zone, int Slot) PhysicalKey(Held h)
+                {
+                    if (socketByHeld.TryGetValue(h, out var sock)) return (0, sock);
+                    var bi = _board.IndexOf(h);
+                    if (bi >= 0) return (0, 100 + bi);
+                    var si = _stash.IndexOf(h);
+                    if (si >= 0) return (1, si);
+                    var ki = _skills.IndexOf(h);
+                    if (ki >= 0) return (2, ki);
+                    return (3, h.Uid);
+                }
+                left = candidates().Where(h => !picked.Contains(h)).OrderBy(PhysicalKey).ToList();
+            }
+            else
+            {
+                left = candidates().Where(h => !picked.Contains(h)).OrderByDescending(Score).ToList();
+            }
             if (left.Count == 0) break;
             var held = left[0];
             if (left.Count > 1)
@@ -804,6 +1061,9 @@ public sealed partial class RunSimulator
     {
         SellValues = _board.Concat(_stash).ToDictionary(h => h, SellValue),
         BoughtThisVisit = new HashSet<Held>(_boughtThisVisit),
+        ActiveWithheld = (!WithholdBlindPool && Withheld is { Count: > 0 } && _day < WithheldUntilDay) ? Withheld : null,
+        Regen = _regen,
+        Shield = 0,  // Shield=0: player shield is combat-only in RunSimulator [ORIGIN: GAME_RULE CombatEngine]
     };
 
     /// <summary>The cards bought at the merchant whose page is open (Observe).</summary>
@@ -837,7 +1097,25 @@ public sealed partial class RunSimulator
     {
         var index = Policy!.Choose(this, decision);
         if (index == Reask && decision.Refreshable) return Reask;
-        return index >= 0 && index < decision.Options.Count ? index : decision.Options.Count - 1;
+        var resolved = index >= 0 && index < decision.Options.Count ? index : decision.Options.Count - 1;
+        if (!_dry && !_counterfactual)
+        {
+            var isEnvSlot = Policy is EnvServer.Slot;
+            if (CaptureSnapshots || isEnvSlot)
+            {
+                var recIndex = EnvServer.ToRecordIndex(decision.Options.Count, resolved);
+                if (recIndex < 0)
+                    throw new InvalidOperationException(
+                        $"Unencodable action index {resolved} (options={decision.Options.Count}, O={EnvServer.O})");
+                if (CaptureSnapshots)
+                {
+                    _dayActions.Add(recIndex);
+                    if (OnQualifyingCommitShop is not null)
+                        _dayCommitSteps.Add(new CommitPrefixStep(recIndex, decision.Kind, decision.Options.Count));
+                }
+            }
+        }
+        return resolved;
     }
     private bool _fatesUsed, _over;
     private string _outcome = "timeout";
@@ -854,6 +1132,9 @@ public sealed partial class RunSimulator
     private Guid? _replacementSet;
     private HashSet<Guid> _target = new();
     private List<Guid> _targetOrder = new();
+    // Tracks whether legacy Retarget() would have a non-empty _target set when RlCleanTargets == true,
+    // so Retarget(initial: false) consumes the exact same 0-or-1 _rng.Next() draws for paired CRN parity.
+    private bool _hadLegacyTarget;
 
     // Measurements.
     private readonly JArray _days = new();
@@ -881,32 +1162,68 @@ public sealed partial class RunSimulator
 
     public JObject Run(int seed)
     {
-        _gold = _config.StartingGold;
-        _xp = _config.StartingXp;
-        _income = _config.Income;
-        _healthMax = _config.StartingHealth;
-        (_healthMaxToday, _healthMaxThisHour) = (0, 0);
-        _regen = 0;
-        _prestige = _data.PrestigeInitial;
-        Array.Clear(_counters);
-        _excluded.Clear();
-        _excluded.UnionWith(_data.ExclusionSet);
-        Retarget(initial: true);
-        var firstDay = StartFrom is { } start ? Begin(start) : 1;
+        SlotPvpWonMinusSparringSum = 0.0;
+        SlotPvpFightCount = 0;
+        CommitT1Fielded = false;
+        int firstDay;
+        if (StartFromSnapshot is { } snap)
+        {
+            firstDay = RestoreFromSnapshot(snap);
+        }
+        else
+        {
+            _nextHeldUid = 1;
+            CommitUid = 0;
+            CommitUntilDay = 0;
+            CommitRootAction = -1;
+            _commitRootPending = null;
+            CommitKeptPastHold = false;
+            _gold = _config.StartingGold;
+            _xp = _config.StartingXp;
+            _income = _config.Income;
+            _healthMax = _config.StartingHealth;
+            (_healthMaxToday, _healthMaxThisHour) = (0, 0);
+            _regen = 0;
+            _prestige = _data.PrestigeInitial;
+            Array.Clear(_counters);
+            _excluded.Clear();
+            _excluded.UnionWith(_data.ExclusionSet);
+            _hadLegacyTarget = false;
+            Retarget(initial: true);
+            firstDay = StartFrom is { } start ? Begin(start) : 1;
+            InstallTransforms();
+        }
 
         for (_day = firstDay; _day <= _config.MaxDays && !_over; _day++)
         {
-            EndDay();
+            var resumingSnapDay = StartFromSnapshot is not null && _day == firstDay;
+            if (!resumingSnapDay)
+                EndDay();
+            _dayActions.Clear();
+            _dayCommitSteps.Clear();
+            _currentDaySnapshot = resumingSnapDay
+                ? StartFromSnapshot
+                : (Policy is not null && CaptureSnapshots && FullCrn ? CaptureDaySnapshot() : null);
+            _currentDaySnapshotJson = null;
             TrackOffline();
             TrackDay8();
             TrackGained();
-            if (OnDayStart is { } onDayStart && _day >= 2 && (StartFrom is null || _day > firstDay)) onDayStart(Capture(), (_wins, _losses, _fatesUsed));
+            if (CommitUid > 0 && _day > CommitUntilDay && HasHeldUid(CommitUid))
+                CommitKeptPastHold = true;
+            if (OnDayStart is { } onDayStart && StartFromSnapshot is null && _day >= 2 && (StartFrom is null || _day > firstDay)) onDayStart(Capture(), (_wins, _losses, _fatesUsed));
             _today = new JObject
             {
                 ["day"] = _day, ["bought"] = new JArray(), ["gained"] = new JArray(),
                 ["choices"] = new JArray(), ["offersSeen"] = 0, ["rerolls"] = 0, ["levelUps"] = 0, ["sold"] = new JArray(), ["lost"] = new JArray(), ["eventFights"] = new JArray(),
                 ["fights"] = new JArray(),
             };
+            if (FullCrn)
+            {
+                _rng = new Random(Seeds.Of(_runSeed, Seeds.Stream.HourRng, _day * 100L));
+                _intuition = new Random(Seeds.Of(_runSeed, Seeds.Stream.Intuition, _day));
+                _spawn = new SpawnQuery(_data, _rng);
+                _seedCounter = _day * 100 * 1000;
+            }
             AddGold(_income);
             if (_day == 1) StartingSocketEffects();
             if (_day > 1) Retarget(initial: false);
@@ -919,6 +1236,12 @@ public sealed partial class RunSimulator
                 if (_over) break;
                 EndHour();
                 _hour++;
+                if (FullCrn)
+                {
+                    _rng = new Random(Seeds.Of(_runSeed, Seeds.Stream.HourRng, _day * 100L + _hour));
+                    _spawn = new SpawnQuery(_data, _rng);
+                    _seedCounter = (_day * 100 + _hour) * 1000;
+                }
                 Dispatch(RunTrigger.HourStarted);
                 if (_over) break;
                 if (hour != "pvp" && ReplacedHour() is { } replaced) Replaced(replaced);
@@ -934,6 +1257,10 @@ public sealed partial class RunSimulator
             _days.Add(_today);
         }
 
+        var finalLastDay = Math.Min(_day - 1, _config.MaxDays);
+        if (CommitUid > 0 && finalLastDay >= CommitUntilDay && HasHeldUid(CommitUid))
+            CommitKeptPastHold = true;
+
         return new JObject
         {
             ["seed"] = seed,
@@ -941,7 +1268,7 @@ public sealed partial class RunSimulator
             ["outcome"] = _outcome,
             ["wins"] = _wins,
             ["losses"] = _losses,
-            ["lastDay"] = Math.Min(_day - 1, _config.MaxDays),
+            ["lastDay"] = finalLastDay,
             ["prestige"] = _prestige,
             ["fatesUsed"] = _fatesUsed,
             ["level"] = _level,
@@ -1006,9 +1333,9 @@ public sealed partial class RunSimulator
             return GhostPool.Grown(held, c);
         }
         foreach (var c in start.Items.OrderBy(c => c.Position))
-            if (_repo.Items.ContainsKey(c.Id) && Take(c) is { } held) _board.Add(held);
+            if (_repo.Items.ContainsKey(c.Id) && Take(c) is { } held) { held.Uid = _nextHeldUid++; _board.Add(held); }
         foreach (var c in start.Skills.OrderBy(c => c.Position))
-            if (_repo.Skills.ContainsKey(c.Id) && Take(c) is { } held) _skills.Add(held);
+            if (_repo.Skills.ContainsKey(c.Id) && Take(c) is { } held) { held.Uid = _nextHeldUid++; _skills.Add(held); }
         // --midgame-keep-stash: the start's stash too (an own state records it, zone 2), in its order while it fits.
         // Off (the default) keeps the stash empty, as exp-143's own starts always had it.
         if (RestoreStash)
@@ -1017,6 +1344,7 @@ public sealed partial class RunSimulator
             foreach (var c in start.Cards.Where(c => c.Zone == 2 && c.Type == "Item").OrderBy(c => c.Position))
                 if (_repo.Items.ContainsKey(c.Id) && Take(c) is { } held && cells + held.Cells <= StashCells)
                 {
+                    held.Uid = _nextHeldUid++;
                     _stash.Add(held);
                     cells += held.Cells;
                     Interlocked.Increment(ref StashRestored);
@@ -1073,6 +1401,20 @@ public sealed partial class RunSimulator
     private List<GhostPool.Board> _sparring = new();
     private int _sparringDay;
     public static int SparringPartners = 3;
+    /// <summary>Optional per-run override for Strength()'s sparring partner count (when > 0); thread-safe & isolated per run.</summary>
+    public int? SparringPartnersOverride { get; set; }
+    private int EffectiveSparringPartners => SparringPartnersOverride is > 0 ? SparringPartnersOverride.Value : SparringPartners;
+
+    /// <summary>Apply a post-prefix sparring partner override, invalidate the cached daily sparring roster,
+    /// and optionally rescore Potential on the new partner scale so shaping deltas stay consistent.</summary>
+    public void SetSparringOverride(int? sparringOverride, bool rescorePotential = false)
+    {
+        SparringPartnersOverride = sparringOverride is > 0 ? sparringOverride : null;
+        _sparringDay = -1;
+        _sparring.Clear();
+        if (rescorePotential && TrackPotential)
+            (Potential, PotentialWins) = (Strength(), _strengthWins);
+    }
 
     /// <summary>How the current board fares against a few real same-day boards (fixed
     /// per day, fixed seeds): a win counts 1, a loss the share of their health taken.</summary>
@@ -1081,7 +1423,9 @@ public sealed partial class RunSimulator
         if (_sparringDay != _day)
         {
             _sparringDay = _day;
-            _sparring = Enumerable.Range(0, SparringPartners).Select(_ => (SparringPool ?? _ghosts).Pick(_day, _intuition)).ToList();
+            var sparRng = FullCrn ? new Random(Seeds.Of(_runSeed, Seeds.Stream.Sparring, _day)) : _intuition;
+            var partnerCount = EffectiveSparringPartners;
+            _sparring = Enumerable.Range(0, partnerCount).Select(_ => (SparringPool ?? _ghosts).Pick(_day, sparRng)).ToList();
         }
         double total = 0;
         var won = 0;
@@ -1106,6 +1450,7 @@ public sealed partial class RunSimulator
         var (healthToday, healthThisHour) = (_healthMaxToday, _healthMaxThisHour);
         var counters = (int[])_counters.Clone();
         var excluded = _excluded.ToList();
+        var nextHeldUid = _nextHeldUid;
         var wasDry = _dry;
         _dry = true;
         double strength = double.NegativeInfinity;
@@ -1116,6 +1461,7 @@ public sealed partial class RunSimulator
         finally
         {
             _dry = wasDry;
+            _nextHeldUid = nextHeldUid;
             _board.Clear();
             _board.AddRange(board);
             _stash.Clear();
@@ -1138,7 +1484,8 @@ public sealed partial class RunSimulator
 
     private void Encounter(List<Option>? forced = null)
     {
-        var options = forced ?? OfferEncounters();
+        var rerollCount = 0;
+        var options = forced ?? OfferEncounters(rerollCount);
         _offeredToday.UnionWith(options.Select(o => o.Id));
         if (options.Count == 0) return;
         Option pick;
@@ -1147,8 +1494,8 @@ public sealed partial class RunSimulator
             // A card can be sold while choosing too, and a sold Compass deals the hour again.
             while (true)
             {
-                var sellable = _board.Concat(_stash).ToList();
-                var choice = Ask(new Decision("encounter", EncounterOptions(options)));
+                var sellable = SellableOutsideShop();
+                var choice = Ask(new Decision("encounter", EncounterOptions(options, sellable)));
                 if (choice < options.Count)
                 {
                     pick = options[choice];
@@ -1165,7 +1512,8 @@ public sealed partial class RunSimulator
                 if (_rerollEncounters)
                 {
                     _rerollEncounters = false;
-                    var again = forced ?? OfferEncounters();  // none of today's earlier ones (_offeredToday)
+                    rerollCount++;
+                    var again = forced ?? OfferEncounters(rerollCount);  // none of today's earlier ones (_offeredToday)
                     if (again.Count > 0) options = again;
                     _offeredToday.UnionWith(options.Select(o => o.Id));
                 }
@@ -1221,11 +1569,52 @@ public sealed partial class RunSimulator
 
     private int _visitDepth;
 
-    /// <summary>The encounter decision as a policy sees it: the encounters, then selling any board
+    private DecisionOption MakeSellOption(Held h, bool forceBind = false)
+    {
+        if (IsCommitLocked(h))
+            throw new InvalidOperationException(
+                $"MakeSellOption called on commit-locked item {h.Card.Name} (uid={h.Uid}, day={_day}, until={CommitUntilDay})");
+        var bind = forceBind || SellOptEnt;
+        return new DecisionOption("sell", h.Card.Id, h.Tier, SellValue(h), Enchantment: bind ? h.Enchantment : null)
+        {
+            BoundHeld = bind ? h : null,
+        };
+    }
+
+    /// <summary>Board-then-stash held items eligible for non-shop sell options (excludes active CommitUid).</summary>
+    private List<Held> SellableOutsideShop()
+    {
+        var list = new List<Held>(_board.Count + _stash.Count);
+        foreach (var h in _board) if (!IsCommitLocked(h)) list.Add(h);
+        foreach (var h in _stash) if (!IsCommitLocked(h)) list.Add(h);
+        return list;
+    }
+
+    /// <summary>Board-then-stash held items eligible for shop sell options (excludes active CommitUid and,
+    /// when NoSameVisitResell is true, non-sell-trigger items in _boughtThisVisit).</summary>
+    private List<Held> SellableInShop()
+    {
+        var list = new List<Held>(_board.Count + _stash.Count);
+        foreach (var h in _board)
+        {
+            if (IsCommitLocked(h)) continue;
+            if (NoSameVisitResell && _boughtThisVisit.Contains(h) && !HasSellTrigger(h.Card)) continue;
+            list.Add(h);
+        }
+        foreach (var h in _stash)
+        {
+            if (IsCommitLocked(h)) continue;
+            if (NoSameVisitResell && _boughtThisVisit.Contains(h) && !HasSellTrigger(h.Card)) continue;
+            list.Add(h);
+        }
+        return list;
+    }
+
+    /// <summary>The encounter decision as a policy sees it: the encounters, then selling any eligible board
     /// or stash card (a sold Compass deals the hour again).</summary>
-    private List<DecisionOption> EncounterOptions(List<Option> options)
+    private List<DecisionOption> EncounterOptions(List<Option> options, IReadOnlyList<Held>? sellable = null)
         => options.Select(o => new DecisionOption(o.Kind, Encounter: o.Id))
-            .Concat(_board.Concat(_stash).Select(h => new DecisionOption("sell", h.Card.Id, h.Tier, SellValue(h))))
+            .Concat((sellable ?? SellableOutsideShop()).Select(h => MakeSellOption(h)))
             .ToList();
 
     /// <summary>One merchant, one ordinary event or pedestal, and one special: the GuidOnly
@@ -1236,17 +1625,20 @@ public sealed partial class RunSimulator
     /// the special comes from the server's day list as live play saw it (RunConfig.OnSpecialList),
     /// the ordinary event and merchant from the days live play offered them on (RunConfig.OnEventList,
     /// OnMerchantList).</summary>
-    private List<Option> OfferEncounters()
+    private List<Option> OfferEncounters(int rerollCount = 0)
     {
+        var rng = FullCrn
+            ? new Random(Seeds.Of(_runSeed, Seeds.Stream.Encounter, _day * 1000L + _hour * 100L + rerollCount))
+            : _rng;
         var options = new List<Option>();
         foreach (var slot in new[] { "merchant", "event", "special" })
         {
             if (_config.HasLists)
             {
-                if (Listed(slot, options) is { } listed) options.Add(listed);
+                if (Listed(slot, options, rng) is { } listed) options.Add(listed);
                 continue;
             }
-            var tier = RollEncounterTier(slot);
+            var tier = RollEncounterTier(slot, rng);
             var pool = slot switch
             {
                 // A GuidOnly merchant comes from the server's day list too (live: Pol, days 6-7).
@@ -1269,12 +1661,12 @@ public sealed partial class RunSimulator
             {
                 // Weighted by each event's live share of its tier (RunConfig.EventShare).
                 var weights = from.Select(o => _config.EventShare(o.Encounter!.Name, from.Count)).ToList();
-                var roll = _rng.NextDouble() * weights.Sum();
+                var roll = rng.NextDouble() * weights.Sum();
                 var k = 0;
                 while (k < from.Count - 1 && (roll -= weights[k]) > 0) k++;
                 options.Add(from[k]);
             }
-            else options.Add(from[_rng.Next(from.Count)]);
+            else options.Add(from[rng.Next(from.Count)]);
         }
         // A ticket held on its day adds its expedition as a fourth option to the day's first encounter
         // hour. Live, 5 of 5 runs holding the Crash Site ticket on day 6 were offered the expedition there
@@ -1293,8 +1685,9 @@ public sealed partial class RunSimulator
     /// <summary>One of a place's fitted list (RunConfig.ListFor), by weight among those still eligible. New
     /// Season 20 encounters that may come today (RunConfig.NewEncounterDays) stand in the event place with
     /// RunConfig.NewEncounterWeight, which no recording gives.</summary>
-    private Option? Listed(string slot, List<Option> options)
+    private Option? Listed(string slot, List<Option> options, Random? rng = null)
     {
+        rng ??= _rng;
         if (_config.ListFor(_day, _hour, slot) is not { } list) return null;
         Option? Make(Guid id)
             => _data.MerchantsById.TryGetValue(id, out var merchant) ? Eligible(id, merchant.Heroes) ? new Option(id, "merchant", merchant, null) : null
@@ -1309,7 +1702,7 @@ public sealed partial class RunSimulator
                     && options.All(x => x.Id != e.Id) && from.All(x => x.Option.Id != e.Id))
                     from.Add((new Option(e.Id, e.Type == "Pedestal" ? "pedestal" : "event", null, e), _config.NewEncounterWeight));
         if (from.Count == 0) return null;
-        var roll = _rng.NextDouble() * from.Sum(o => o.Weight);
+        var roll = rng.NextDouble() * from.Sum(o => o.Weight);
         var k = 0;
         while (k < from.Count - 1 && (roll -= from[k].Weight) > 0) k++;
         return from[k].Option;
@@ -1367,11 +1760,12 @@ public sealed partial class RunSimulator
         => (heroes.Contains(_config.Hero) || heroes.Contains("Common"))
            && !_offeredToday.Contains(id) && !_visitedSingle.Contains(id) && !_excluded.Contains(id);
 
-    private string RollEncounterTier(string slot)
+    private string RollEncounterTier(string slot, Random? rng = null)
     {
+        rng ??= _rng;
         // GameData's flat table, unless live play measured this slot on this day (EncounterTiersByDay).
         var odds = _config.EncounterTiersFor(_day, slot) ?? (JObject)_data.GameMode["EncounterSpawnTierPercentages"]!;
-        var roll = _rng.NextDouble() * odds.Properties().Sum(p => (double)p.Value);
+        var roll = rng.NextDouble() * odds.Properties().Sum(p => (double)p.Value);
         foreach (var p in odds.Properties())
         {
             roll -= (double)p.Value;
@@ -1464,7 +1858,7 @@ public sealed partial class RunSimulator
         var shown = new HashSet<Guid>();
         var rerolls = merchant.RerollsAllowed;
         var baseCost = merchant.RerollCost;
-        var (visit, deal) = (Crn ? NextShopVisit() : 0, 0);
+        var (visit, deal) = (UseCrn ? NextShopVisit() : 0, 0);
         var offers = Deal(merchant, shown, visit, deal);
         if (Policy is not null)
         {
@@ -1508,15 +1902,58 @@ public sealed partial class RunSimulator
         var deal = 0;
         var rerolls = merchant.RerollsAllowed;
         var baseCost = merchant.RerollCost;
+        var cancelledThisDeal = WindowBuys ? new HashSet<Offer>(ReferenceEqualityComparer.Instance) : null;
+        var capturedThisDeal = false;
         while (true)
         {
+            if (_commitBootstrap is { } cb && cb.PrefixCursor == cb.PrefixSteps.Length)
+            {
+                PrepareCommitRootBuy(merchant, offers, rerolls, baseCost, cancelledThisDeal, cb);
+            }
             var cost = RerollPrice(baseCost);
             var priced = Priced(offers);
-            var options = ShopOptions(priced, rerolls, cost, out var buyable);
-            var sellable = _board.Concat(_stash).ToList();  // the sell options, in ShopOptions' order
+            var options = ShopOptions(priced, rerolls, cost, out var buyable,
+                                      rawOffers: offers, cancelledThisDeal: cancelledThisDeal, out var buyEntries, out var sellable);
+            if (_commitRootPending is { } pendingCheck)
+            {
+                var rootOptIdx = -1;
+                for (var bi = 0; bi < buyEntries.Count; bi++)
+                {
+                    if (!buyEntries[bi].IsWindowBuy && ReferenceEquals(buyEntries[bi].RawOffer, pendingCheck.RawOffer))
+                    {
+                        rootOptIdx = bi;
+                        break;
+                    }
+                }
+                if (rootOptIdx < 0 || rootOptIdx >= EnvServer.O || EnvServer.ToRecordIndex(options.Count, rootOptIdx) != rootOptIdx
+                    || options[rootOptIdx].Kind != "buy")
+                {
+                    CommitRootAction = -1;
+                    _commitRootPending = null;
+                    throw new CommitBootstrapAbortedException(
+                        $"Commit-Start root offer {pendingCheck.CardId}@{pendingCheck.Tier} not directly buyable at step-0 (rootOptIdx={rootOptIdx}, options={options.Count})");
+                }
+                CommitRootAction = rootOptIdx;
+                pendingCheck.RootAction = rootOptIdx;
+            }
+            if (OnQualifyingCommitShop is not null && !capturedThisDeal && _commitBootstrap is null && _commitRootPending is null
+                && StartFromSnapshot is null && CommitUid == 0 && !_dry && !_counterfactual
+                && _day >= CommitDayMin && _day <= CommitDayMax && (!CommitRequireLoss || _losses >= 1)
+                && TryFindQualifyingCommitOffer(priced, CommitOfferPicker, out var qIdx))
+            {
+                capturedThisDeal = true;
+                var q = priced[qIdx];
+                OnQualifyingCommitShop(GetCurrentDaySnapshotJsonBytes(), _dayCommitSteps.ToArray(), _day, qIdx, q.Card.Id, q.Tier, q.Price);
+            }
             _window = priced.Where(o => o.Price > _gold || !Fits(o.Card, o.Tier, o.Cells)).ToList();  // shown to the policy's observation only
             var choice = Ask(new Decision("shop", options, merchant.Id) { Refreshable = true });
             _window = null;
+            if (_commitRootPending is { } pendingRoot)
+            {
+                if (choice != pendingRoot.RootAction)
+                    throw new InvalidOperationException(
+                        $"Commit-Start step-0 invariant violation: expected action={pendingRoot.RootAction}, got {choice}");
+            }
             if (choice == Reask) continue;  // the board was laid out anew: what fits is listed again
             switch (options[choice].Kind)
             {
@@ -1528,7 +1965,8 @@ public sealed partial class RunSimulator
                     {
                         var costNow = RerollPrice(baseCost);
                         var pricedNow = Priced(offers);
-                        var optsNow = ShopOptions(pricedNow, rerolls, costNow, out _);
+                        var optsNow = ShopOptions(pricedNow, rerolls, costNow, out _,
+                                                  rawOffers: offers, cancelledThisDeal: cancelledThisDeal, out _, out _);
                         _window = pricedNow.Where(o => o.Price > _gold || !Fits(o.Card, o.Tier, o.Cells)).ToList();
                         return new Decision("shop", optsNow, merchant.Id) { Refreshable = true };
                     });
@@ -1540,32 +1978,779 @@ public sealed partial class RunSimulator
                     rerolls--;
                     _today["rerolls"] = (int)_today["rerolls"]! + 1;
                     offers = Deal(merchant, shown, visit, ++deal);
+                    cancelledThisDeal?.Clear();
+                    capturedThisDeal = false;
                     continue;
             }
-            var offer = buyable[choice];
+            var entry = buyEntries[choice];
+            if (entry.IsWindowBuy)
+            {
+                var acquired = LiquidateForOffer(merchant, offers, entry.PricedOffer, entry.RawOffer,
+                                                 rerolls, baseCost, cancelledThisDeal!);
+                if (acquired && merchant.PickOne) return;
+                continue;
+            }
+            var offer = entry.PricedOffer;
             offers.RemoveAt(priced.IndexOf(offer));
-            if (!Acquire(offer.Card, offer.Tier, enchantment: offer.Enchantment, tiny: offer.Tiny)) continue;
+            if (!Acquire(offer.Card, offer.Tier, enchantment: offer.Enchantment, tiny: offer.Tiny))
+            {
+                if (_commitRootPending is not null)
+                    throw new InvalidOperationException(
+                        $"Commit-Start step-0 Acquire failed for {offer.Card.Name}@{offer.Tier}");
+                continue;
+            }
             AddGold(-offer.Price);
             Note("bought", $"{offer.Card.Name}@{offer.Tier}");
             if (_lastAcquired is { } bought) { _boughtThisVisit.Add(bought); Dispatch(RunTrigger.CardPurchased, subject: bought); }
             _boughtDay.TryAdd(offer.Card.Id, _day);
+            if (_commitRootPending is { } crp)
+            {
+                if (_lastAcquired is not { } commitBought || commitBought.Uid <= 0)
+                    throw new InvalidOperationException(
+                        $"Commit-Start step-0 invariant violation: Acquire succeeded for {offer.Card.Name}@{offer.Tier} with invalid _lastAcquired Uid={_lastAcquired?.Uid ?? 0}");
+                CommitUid = commitBought.Uid;
+                CommitUntilDay = _day + crp.HoldDays;
+                CommitKeptPastHold = false;
+                CommitRootAction = -1;
+                _commitRootPending = null;
+                if (PlacementProvider is not null) PlaceByProvider(allowRebalanceFallback: false);
+                else if (!PolicyPlacement) Rebalance();
+                CommitT1Fielded = _board.Any(h => h.Uid == CommitUid);
+                if (CommitT1Fielded) OnCommitT1Fielded?.Invoke();
+                ReseedFuture(crp.FutureSeed);
+            }
+            else if (PostBuyPlace && PlacementProvider is not null)
+            {
+                PlaceByProvider(allowRebalanceFallback: false);
+            }
             if (merchant.PickOne) return;
         }
     }
 
+    private readonly record struct ShopBuyEntry(Offer PricedOffer, Offer RawOffer, bool IsWindowBuy);
+
     /// <summary>A shop decision as a policy sees it: each affordable offer, reroll if allowed and
     /// affordable, leave.</summary>
     private List<DecisionOption> ShopOptions(List<Offer> offers, int rerolls, int cost, out List<Offer> buyable)
+        => ShopOptions(offers, rerolls, cost, out buyable, rawOffers: null, cancelledThisDeal: null, out _, out _);
+
+    private List<DecisionOption> ShopOptions(List<Offer> offers, int rerolls, int cost, out List<Offer> buyable,
+                                             List<Offer>? rawOffers, HashSet<Offer>? cancelledThisDeal,
+                                             out List<ShopBuyEntry> buyEntries, out List<Held> sellable)
     {
         // The bot's recorded decisions keep every affordable offer (it makes room by its rule).
-        buyable = offers.Where(o => o.Price <= _gold && (Policy is null || Fits(o.Card, o.Tier, o.Cells))).ToList();
-        var options = buyable.Select(o => new DecisionOption("buy", o.Card.Id, o.Tier, o.Price, Enchantment: o.Enchantment)).ToList();
+        buyable = new List<Offer>();
+        buyEntries = new List<ShopBuyEntry>();
+        var options = new List<DecisionOption>();
+        for (var idx = 0; idx < offers.Count; idx++)
+        {
+            var o = offers[idx];
+            if (o.Price <= _gold && (Policy is null || Fits(o.Card, o.Tier, o.Cells)))
+            {
+                buyable.Add(o);
+                buyEntries.Add(new ShopBuyEntry(o, rawOffers is not null ? rawOffers[idx] : o, false));
+                options.Add(new DecisionOption("buy", o.Card.Id, o.Tier, o.Price, Enchantment: o.Enchantment));
+            }
+        }
+        // --window-buys: append static-DP feasible deficit offers as "buy" options BEFORE reroll/sell/pass
+        // (direct + window offers <= shelf size <= 10, so O=32 never truncates buy options).
+        // Also enforce exact EnvServer E=40 window entity capacity so every exposed window buy has a valid ent_type==5 slot.
+        if (WindowBuys && Policy is not null && rawOffers is not null)
+        {
+            var hSell = SellableForWindowBuy();
+            var heldEncoded = Math.Min(10, _board.Count) + Math.Min(10, _stash.Count) + Math.Min(12, _skills.Count);
+            var socketsEncoded = Math.Min(Math.Max(0, EnvServer.E - heldEncoded), _sockets.All.Count());
+            var windowCap = Math.Max(0, EnvServer.E - (heldEncoded + socketsEncoded));
+            var winIdx = 0;
+            for (var idx = 0; idx < offers.Count; idx++)
+            {
+                var o = offers[idx];
+                if (o.Price <= _gold && Fits(o.Card, o.Tier, o.Cells)) continue;
+                var curWinIdx = winIdx++;
+                if (curWinIdx >= windowCap) continue;
+                var raw = rawOffers[idx];
+                if (cancelledThisDeal is not null && cancelledThisDeal.Contains(raw)) continue;
+                if (!CanAcquire(o.Card, o.Tier)) continue;
+                if (!CanFundAndFit(o, hSell, staged: null, currentGold: _gold, maxSells: WindowBuyMaxSells)) continue;
+                buyEntries.Add(new ShopBuyEntry(o, raw, true));
+                options.Add(new DecisionOption("buy", o.Card.Id, o.Tier, o.Price, Enchantment: o.Enchantment)
+                {
+                    BoundWindowOffer = o,
+                });
+            }
+        }
         if (rerolls > 0 && _gold >= cost) options.Add(new DecisionOption("reroll", Price: cost));
-        // Selling is part of shopping: every board and stash card, at its sell value. The bot's
-        // recorded decisions list them too (it never picks them), so imitation sees them as options.
-        options.AddRange(_board.Concat(_stash).Select(h => new DecisionOption("sell", h.Card.Id, h.Tier, SellValue(h))));
+        sellable = SellableInShop();
+        options.AddRange(sellable.Select(h => MakeSellOption(h)));
         options.Add(new DecisionOption("pass"));
         return options;
+    }
+
+    /// <summary>Sellable pool for --window-buys liquidation: (_board U _stash) \ (_boughtThisVisit U {h : IsCommitLocked(h)}) in board-then-stash order (lock active only while _day < CommitUntilDay).</summary>
+    private List<Held> SellableForWindowBuy()
+    {
+        var list = new List<Held>(_board.Count + _stash.Count);
+        foreach (var h in _board) if (!_boughtThisVisit.Contains(h) && !IsCommitLocked(h)) list.Add(h);
+        foreach (var h in _stash) if (!_boughtThisVisit.Contains(h) && !IsCommitLocked(h)) list.Add(h);
+        return list;
+    }
+
+    /// <summary>Stash-only sellable pool for Commit-Start Tier-2 funding: _stash \ (_boughtThisVisit U {h : IsCommitLocked(h)}).</summary>
+    private List<Held> SellableStashForCommit()
+    {
+        var list = new List<Held>(_stash.Count);
+        foreach (var h in _stash) if (!_boughtThisVisit.Contains(h) && !IsCommitLocked(h)) list.Add(h);
+        return list;
+    }
+
+    /// <summary>Board sellable pool for Commit-Start Tier-3 funding (at most 1 weakest-Score item): _board \ (_boughtThisVisit U {h : IsCommitLocked(h)}).</summary>
+    private List<Held> SellableBoardForCommit()
+    {
+        var list = new List<Held>(_board.Count);
+        foreach (var h in _board) if (!_boughtThisVisit.Contains(h) && !IsCommitLocked(h)) list.Add(h);
+        return list;
+    }
+
+    /// <summary>Three-tier non-destructive funding for Commit-Start offers:
+    /// Tier 1: directly affordable and fits (0 sells).
+    /// Tier 2: minimum-sell-value stash-only subset (0 board sells; non-trigger stash preferred).
+    /// Tier 3: at most 1 weakest-Score board item + minimum-sell-value stash subset (rejects offers needing >= 2 board sells).</summary>
+    private bool TryFindCommitFunding(Offer offer, out List<Held> preSells)
+    {
+        if (offer.Price <= _gold && Fits(offer.Card, offer.Tier, offer.Cells))
+        {
+            preSells = new List<Held>();
+            return true;
+        }
+        var stashSell = SellableStashForCommit();
+        var stashNoTrig = stashSell.Where(h => !HasSellTrigger(h.Card)).ToList();
+        if (stashSell.Count > 0)
+        {
+            if (TryFindMinValueSellSubset(offer, stashNoTrig, _gold, WindowBuyMaxSells, out preSells))
+                return true;
+            if (TryFindMinValueSellSubset(offer, stashSell, _gold, WindowBuyMaxSells, out preSells))
+                return true;
+        }
+        // Tier 3: allow selling at most 1 board item (weakest Score first, non-trigger preferred) + optional stash items.
+        var boardSell = SellableBoardForCommit();
+        if (boardSell.Count == 0)
+        {
+            preSells = new List<Held>();
+            return false;
+        }
+        boardSell.Sort((a, b) =>
+        {
+            var tCmp = (HasSellTrigger(a.Card) ? 1 : 0).CompareTo(HasSellTrigger(b.Card) ? 1 : 0);
+            if (tCmp != 0) return tCmp;
+            return Score(a).CompareTo(Score(b));
+        });
+        var singleSet = new HashSet<Held>(ReferenceEqualityComparer.Instance);
+        foreach (var b in boardSell)
+        {
+            var goldAfterB = _gold + SellValue(b);
+            singleSet.Clear();
+            singleSet.Add(b);
+            if (goldAfterB >= offer.Price && FitsAfterRemoving(offer, singleSet))
+            {
+                preSells = new List<Held> { b };
+                return true;
+            }
+            if (stashSell.Count > 0 && WindowBuyMaxSells > 1)
+            {
+                if (TryFindMinValueSellSubset(offer, stashNoTrig, goldAfterB, WindowBuyMaxSells - 1, out var stSub, preRemoved: singleSet)
+                    || TryFindMinValueSellSubset(offer, stashSell, goldAfterB, WindowBuyMaxSells - 1, out stSub, preRemoved: singleSet))
+                {
+                    preSells = new List<Held>(1 + stSub.Count) { b };
+                    preSells.AddRange(stSub);
+                    return true;
+                }
+            }
+        }
+        preSells = new List<Held>();
+        return false;
+    }
+
+    /// <summary>Dry board-fieldability check (zero mutation of _rng, _nextHeldUid, _placed, or static counters):
+    /// returns true iff acquiring offer (after removing preSells) causes the active placer
+    /// (PlacementProvider if set, else built-in Rebalance Score ordering) to field the item on _board.</summary>
+    private bool WouldFieldOnBoardAfterAcquire(Offer offer, IReadOnlyList<Held> preSells)
+    {
+        if (!_repo.Items.ContainsKey(offer.Card.Id)) return false;
+        var cand = new Held { Card = offer.Card, Tier = offer.Tier, Enchantment = offer.Enchantment };
+        if (offer.Tiny && (offer.Card.Size is "Medium" or "Large")) cand.Add(ECardAttributeType.Tiny, 1);
+        if (KeptTicket(cand)) return false;
+
+        var savedBoard = _board.ToList();
+        var savedStash = _stash.ToList();
+        var savedPlaced = _placed;
+        var preSet = preSells.Count > 0 ? new HashSet<Held>(preSells, ReferenceEqualityComparer.Instance) : null;
+        try
+        {
+            if (preSet is not null)
+            {
+                _board.RemoveAll(h => preSet.Contains(h));
+                _stash.RemoveAll(h => preSet.Contains(h));
+            }
+            if (cand.Cells <= BoardFree) _board.Add(cand);
+            else _stash.Add(cand);
+
+            if (PlacementProvider is ModelPlacement mp)
+            {
+                var problem = PlacementProblem();
+                var heldItems = _board.Concat(_stash).Where(h => _repo.Items.ContainsKey(h.Card.Id)).ToList();
+                var othersCells = _board.Concat(_stash).Where(h => !_repo.Items.ContainsKey(h.Card.Id)).Sum(h => h.Cells);
+                var candIdx = heldItems.FindIndex(h => ReferenceEquals(h, cand));
+                if (candIdx < 0) return false;
+                foreach (var c in mp.Ranked(problem, forceVersus: UseVersusPicker))
+                {
+                    if (c.Length != problem.Pieces.Count || !PlacementCheck.Valid(problem, c)) continue;
+                    var benched = othersCells + heldItems.Where((_, k) => c[k] < 0).Sum(h => h.Cells);
+                    if (benched <= StashCells)
+                        return c[candIdx] >= 0;
+                }
+                // Matches PlaceByProvider(allowRebalanceFallback: false): no Rebalance fallback if provider yields no valid layout.
+                return _board.Contains(cand);
+            }
+            else if (PlacementProvider is not null)
+            {
+                var problem = PlacementProblem();
+                var heldItems = _board.Concat(_stash).Where(h => _repo.Items.ContainsKey(h.Card.Id)).ToList();
+                var candIdx = heldItems.FindIndex(h => ReferenceEquals(h, cand));
+                if (candIdx < 0) return false;
+                var starts = PlacementProvider.Place(problem);
+                if (starts is not null && starts.Length == problem.Pieces.Count && PlacementCheck.Valid(problem, starts))
+                    return starts[candIdx] >= 0;
+                // Matches PlaceByProvider(allowRebalanceFallback: false): no Rebalance fallback if provider returns null/invalid.
+                return _board.Contains(cand);
+            }
+
+            // Built-in Rebalance deterministic Score ordering (RunPhase.cs:563-572), used only when PlacementProvider is null.
+            var all = _board.Concat(_stash).OrderByDescending(Score).ToList();
+            var capacity = _config.BoardCellsAt(_level);
+            var cells = 0;
+            foreach (var held in all)
+            {
+                if (cells + held.Cells <= capacity && _repo.Items.ContainsKey(held.Card.Id) && !KeptTicket(held))
+                {
+                    if (ReferenceEquals(held, cand)) return true;
+                    cells += held.Cells;
+                }
+            }
+            return false;
+        }
+        finally
+        {
+            _board.Clear(); _board.AddRange(savedBoard);
+            _stash.Clear(); _stash.AddRange(savedStash);
+            _placed = savedPlaced;
+        }
+    }
+
+    /// <summary>Card-agnostic Commit-Start offer qualification on CommitDayMin..CommitDayMax non-commit shops.
+    /// Criteria: _day in [CommitDayMin, CommitDayMax], (!CommitRequireLoss || _losses >= 1), Type=="Item", !HasSellTrigger,
+    /// not held in _board/_stash, offerTierIdx >= boardMedianTier (size-invariant upper median tiers[n/2]),
+    /// Price >= shopPriceP75 (scale-free 75th percentile of shop item prices), CanAcquire, Tier 1-3 funding
+    /// (0 sells / stash-only / <= 1 board item + stash), and WouldFieldOnBoardAfterAcquire == true.
+    /// Draws uniformly via pickIndex (isolated RNG) when >1 qualify.</summary>
+    public bool TryFindQualifyingCommitOffer(IReadOnlyList<Offer> offers, Func<int, int>? pickIndex, out int offerIdx)
+    {
+        offerIdx = -1;
+        if (_day < CommitDayMin || _day > CommitDayMax || (CommitRequireLoss && _losses < 1)
+            || CommitUid > 0 || _commitBootstrap is not null || _commitRootPending is not null || offers.Count == 0)
+            return false;
+
+        var itemPrices = new List<int>(offers.Count);
+        for (var i = 0; i < offers.Count; i++)
+            if (offers[i].Card.Type == "Item") itemPrices.Add(offers[i].Price);
+        if (itemPrices.Count == 0) return false;
+        itemPrices.Sort();
+        // [ORIGIN: HEURISTIC_PRIOR — top-quartile shop item price filter (scale-free across heroes/days)]
+        var p75Idx = Math.Clamp((int)Math.Ceiling(0.75 * itemPrices.Count) - 1, 0, itemPrices.Count - 1);
+        var shopPriceP75 = itemPrices[p75Idx];
+
+        // [ORIGIN: DERIVED — upper-median board tier index tiers[n/2], size-invariant across Small/Medium/Large]
+        var boardMedianTier = 0;
+        if (_board.Count > 0)
+        {
+            var boardTiers = new List<int>(_board.Count);
+            foreach (var h in _board)
+            {
+                var ti = Array.IndexOf(RunData.TierOrder, h.Tier);
+                if (ti >= 0) boardTiers.Add(ti);
+            }
+            if (boardTiers.Count > 0)
+            {
+                boardTiers.Sort();
+                boardMedianTier = boardTiers[boardTiers.Count / 2];
+            }
+        }
+
+        var heldIds = new HashSet<Guid>(_board.Count + _stash.Count);
+        foreach (var h in _board) heldIds.Add(h.Card.Id);
+        foreach (var h in _stash) heldIds.Add(h.Card.Id);
+
+        List<int>? qualifying = null;
+        for (var i = 0; i < offers.Count; i++)
+        {
+            var o = offers[i];
+            if (o.Card.Type != "Item") continue;
+            if (HasSellTrigger(o.Card)) continue;
+            if (heldIds.Contains(o.Card.Id)) continue;
+            if (o.Price < shopPriceP75) continue;
+            var offerTierIdx = Array.IndexOf(RunData.TierOrder, o.Tier);
+            if (offerTierIdx < boardMedianTier) continue;
+            if (!CanAcquire(o.Card, o.Tier)) continue;
+            if (!TryFindCommitFunding(o, out var preSells)) continue;
+            if (!WouldFieldOnBoardAfterAcquire(o, preSells))
+            {
+                OnCommitFieldReject?.Invoke();
+                continue;
+            }
+            qualifying ??= new List<int>(offers.Count);
+            qualifying.Add(i);
+        }
+        if (qualifying is null || qualifying.Count == 0) return false;
+        if (qualifying.Count == 1)
+        {
+            offerIdx = qualifying[0];
+            return true;
+        }
+        if (pickIndex is null)
+            throw new InvalidOperationException("TryFindQualifyingCommitOffer requires isolated pickIndex when >1 offers qualify");
+        var picked = pickIndex(qualifying.Count);
+        if (picked < 0 || picked >= qualifying.Count)
+            throw new ArgumentOutOfRangeException(nameof(pickIndex), $"pickIndex returned {picked} outside [0, {qualifying.Count})");
+        offerIdx = qualifying[picked];
+        return true;
+    }
+
+    /// <summary>Exact minimum-total-SellValue subset S of hSell with |S| <= maxSells such that
+    /// currentGold + sum(SellValue(S)) >= offer.Price and FitsAfterRemoving(offer, S) for a non-held Item offer.
+    /// Ties break by smaller |S|, then stash before board, then lower index.</summary>
+    private bool TryFindMinValueSellSubset(Offer offer, IReadOnlyList<Held> hSell, int currentGold, int maxSells, out List<Held> subset, IReadOnlySet<Held>? preRemoved = null)
+    {
+        if (currentGold >= offer.Price && FitsAfterRemoving(offer, preRemoved))
+        {
+            subset = new List<Held>();
+            return true;
+        }
+        if (maxSells <= 0 || hSell.Count == 0)
+        {
+            subset = new List<Held>();
+            return false;
+        }
+
+        var needGold = Math.Max(0, offer.Price - currentGold);
+        var boardSet = new HashSet<Held>(_board, ReferenceEqualityComparer.Instance);
+        var stashSet = new HashSet<Held>(_stash, ReferenceEqualityComparer.Instance);
+        var cand = new List<(Held Item, bool OnBoard, int Cells, int Value, int OrigIdx)>(hSell.Count);
+        for (var i = 0; i < hSell.Count; i++)
+        {
+            var h = hSell[i];
+            if (preRemoved is not null && preRemoved.Contains(h)) continue;
+            var onBoard = boardSet.Contains(h);
+            var onStash = !onBoard && stashSet.Contains(h);
+            if (!onBoard && !onStash) continue;
+            cand.Add((h, onBoard, h.Cells, SellValue(h), i));
+        }
+        if (cand.Count == 0)
+        {
+            subset = new List<Held>();
+            return false;
+        }
+        if (cand.Count > 31)
+            throw new InvalidOperationException($"TryFindMinValueSellSubset: hSell count {cand.Count} exceeds 31-bit mask limit");
+
+        cand.Sort((a, b) =>
+        {
+            var c = a.Value.CompareTo(b.Value);
+            if (c != 0) return c;
+            c = (a.OnBoard ? 1 : 0).CompareTo(b.OnBoard ? 1 : 0);
+            return c != 0 ? c : a.OrigIdx.CompareTo(b.OrigIdx);
+        });
+
+        var boardUsed = 0;
+        foreach (var h in _board) if (preRemoved is null || !preRemoved.Contains(h)) boardUsed += h.Cells;
+        var stashUsed = 0;
+        foreach (var h in _stash) if (preRemoved is null || !preRemoved.Contains(h)) stashUsed += h.Cells;
+        var needBoard = Math.Max(0, offer.Cells - (_config.BoardCellsAt(_level) - boardUsed));
+        var needStash = Math.Max(0, offer.Cells - (StashCells - stashUsed));
+        var kCap = Math.Min(maxSells, cand.Count);
+
+        var bestVal = int.MaxValue;
+        var bestCount = int.MaxValue;
+        var bestMask = 0u;
+        var found = false;
+
+        void Dfs(int startIdx, int curCount, int curVal, int freedBoard, int freedStash, uint mask)
+        {
+            if (curCount > 0 && curVal >= needGold && (freedBoard >= needBoard || freedStash >= needStash))
+            {
+                if (!found || curVal < bestVal || (curVal == bestVal && curCount < bestCount))
+                {
+                    found = true;
+                    bestVal = curVal;
+                    bestCount = curCount;
+                    bestMask = mask;
+                }
+                return;
+            }
+            if (curCount >= kCap) return;
+            for (var i = startIdx; i < cand.Count; i++)
+            {
+                var item = cand[i];
+                var nextVal = curVal + item.Value;
+                if (found && (nextVal > bestVal || (nextVal == bestVal && curCount + 1 >= bestCount)))
+                    break;
+                Dfs(i + 1, curCount + 1, nextVal,
+                    freedBoard + (item.OnBoard ? item.Cells : 0),
+                    freedStash + (!item.OnBoard ? item.Cells : 0),
+                    mask | (1u << i));
+            }
+        }
+
+        Dfs(0, 0, 0, 0, 0, 0u);
+        if (!found)
+        {
+            subset = new List<Held>();
+            return false;
+        }
+        subset = new List<Held>(bestCount);
+        for (var i = 0; i < cand.Count; i++)
+            if ((bestMask & (1u << i)) != 0) subset.Add(cand[i].Item);
+        return true;
+    }
+
+    /// <summary>Prepares Commit-Start step-0 pre-buy shop state on the replayed target shop:
+    /// verifies CommitDayMin..CommitDayMax / CommitRequireLoss and exact offer match, executes any required Tier 1-3 pre-sells
+    /// (0 sells / stash-only / <= 1 board item + stash), re-verifies direct affordability + Fits + board-fieldability,
+    /// sets StartType=CommitStartType and _commitRootPending, and clears _commitBootstrap so ShopByPolicy yields step-0 with CommitRootAction >= 0.</summary>
+    private void PrepareCommitRootBuy(RunData.Merchant merchant, List<Offer> offers, int rerolls, int baseCost,
+                                      HashSet<Offer>? cancelledThisDeal, CommitBootstrapState cb)
+    {
+        if (_day < CommitDayMin || _day > CommitDayMax || (CommitRequireLoss && _losses < 1))
+            throw new CommitBootstrapAbortedException(
+                $"Commit-Start replay invariant mismatch: day={_day} (allowed [{CommitDayMin},{CommitDayMax}]) wins={_wins} losses={_losses} requireLoss={CommitRequireLoss}");
+        if (cb.OfferIdx < 0 || cb.OfferIdx >= offers.Count)
+            throw new CommitBootstrapAbortedException(
+                $"Commit-Start replay mismatch: offerIdx={cb.OfferIdx} out of range [0, {offers.Count}) on day={_day} hour={_hour}");
+        var targetRaw = offers[cb.OfferIdx];
+        if (targetRaw.Card.Id != cb.CardId || targetRaw.Tier != cb.Tier)
+            throw new CommitBootstrapAbortedException(
+                $"Commit-Start replay mismatch: expected {cb.CardId}@{cb.Tier}, got {targetRaw.Card.Id}@{targetRaw.Tier} at offerIdx={cb.OfferIdx}");
+
+        var pricedBefore = Priced(offers);
+        var targetPriced = pricedBefore[cb.OfferIdx];
+        if (!TryFindCommitFunding(targetPriced, out var toSell))
+            throw new CommitBootstrapAbortedException(
+                $"Commit-Start bootstrap: banked offer {targetPriced.Card.Name}@{targetPriced.Tier} (price={targetPriced.Price}, gold={_gold}) has no Tier 1-3 funding");
+        foreach (var h in toSell)
+        {
+            if (_board.Any(x => ReferenceEquals(x, h)) || _stash.Any(x => ReferenceEquals(x, h)))
+                Sell(h);
+        }
+
+        var rawIdx = offers.FindIndex(x => ReferenceEquals(x, targetRaw));
+        if (rawIdx < 0)
+            throw new CommitBootstrapAbortedException($"Commit-Start dynamic abort: target offer removed during stash liquidation ({cb.CardId}@{cb.Tier})");
+        var repriced = Priced(offers)[rawIdx];
+        if (_gold < repriced.Price || !Fits(repriced.Card, repriced.Tier, repriced.Cells) || !CanAcquire(repriced.Card, repriced.Tier))
+            throw new CommitBootstrapAbortedException(
+                $"Commit-Start dynamic abort: post-sell gold={_gold} < price={repriced.Price} or !Fits/!CanAcquire for {repriced.Card.Name}@{repriced.Tier}");
+        if (!WouldFieldOnBoardAfterAcquire(repriced, Array.Empty<Held>()))
+        {
+            OnCommitFieldReject?.Invoke();
+            throw new CommitBootstrapAbortedException(
+                $"Commit-Start fieldability abort: {repriced.Card.Name}@{repriced.Tier} would not field on board");
+        }
+
+        CommitUid = 0;
+        CommitUntilDay = 0;
+        CommitKeptPastHold = false;
+        CommitT1Fielded = false;
+        StartType = CommitStartType;
+        _commitRootPending = new CommitRootPendingState
+        {
+            RawOffer = targetRaw,
+            CardId = repriced.Card.Id,
+            Tier = repriced.Tier,
+            HoldDays = cb.HoldDays,
+            FutureSeed = cb.FutureSeed,
+            RootAction = -1,
+        };
+        _commitBootstrap = null;
+    }
+
+    /// <summary>Static mirror of Acquire() pre-checks: returns false if card is actively withheld,
+    /// is neither Item nor Skill, or is a Skill already owned at a different/non-upgradable tier.</summary>
+    private bool CanAcquire(RunData.CardMeta card, string tier)
+    {
+        if (IsWithheld(card.Id)) return false;
+        if (card.Type == "Skill")
+        {
+            if (_skills.FirstOrDefault(s => s.Card.Id == card.Id) is { } have)
+            {
+                var up = Array.IndexOf(RunData.TierOrder, have.Tier) + 1;
+                return tier == have.Tier && up > 0 && up < RunData.TierOrder.Length
+                       && card.HasTier(RunData.TierOrder[up]);
+            }
+            return true;
+        }
+        return card.Type == "Item";
+    }
+
+    /// <summary>Static exact check matching Fits(CardMeta, string, int) after hypothetically removing `removed`.</summary>
+    private bool FitsAfterRemoving(Offer offer, IReadOnlySet<Held>? removed)
+    {
+        if (offer.Card.Type == "Skill") return true;
+        if (_config.MergeDuplicates && offer.Tier is not ("Diamond" or "Legendary")
+            && Array.IndexOf(RunData.TierOrder, offer.Tier) is var at and >= 0
+            && at + 1 < RunData.TierOrder.Length
+            && offer.Card.HasTier(RunData.TierOrder[at + 1]))
+        {
+            foreach (var h in _board)
+                if ((removed is null || !removed.Contains(h)) && h.Card.Id == offer.Card.Id && h.Tier == offer.Tier)
+                    return true;
+            foreach (var h in _stash)
+                if ((removed is null || !removed.Contains(h)) && h.Card.Id == offer.Card.Id && h.Tier == offer.Tier)
+                    return true;
+        }
+        var boardUsed = 0;
+        foreach (var h in _board)
+            if (removed is null || !removed.Contains(h)) boardUsed += h.Cells;
+        if (offer.Cells <= _config.BoardCellsAt(_level) - boardUsed) return true;
+        var stashUsed = 0;
+        foreach (var h in _stash)
+            if (removed is null || !removed.Contains(h)) stashUsed += h.Cells;
+        return offer.Cells <= StashCells - stashUsed;
+    }
+
+    /// <summary>Exact static subset-DP feasibility for --window-buys: returns true iff there exists S subset of
+    /// unstaged items in hSell with |S| <= maxSells such that currentGold + sum(SellValue(S)) >= offer.Price
+    /// AND FitsAfterRemoving(offer, staged U S). Preconditions: maxSells >= 0, offer.Price >= 0.</summary>
+    private bool CanFundAndFit(Offer offer, IReadOnlyList<Held> hSell, IReadOnlySet<Held>? staged, int currentGold, int maxSells)
+    {
+        if (currentGold >= offer.Price && FitsAfterRemoving(offer, staged)) return true;
+        if (maxSells <= 0) return false;
+        var needGold = Math.Max(0, offer.Price - currentGold);
+
+        var boardSet = new HashSet<Held>(_board, ReferenceEqualityComparer.Instance);
+        var stashSet = new HashSet<Held>(_stash, ReferenceEqualityComparer.Instance);
+        var avail = new List<(Held Item, bool OnBoard, int Cells, int Value)>(hSell.Count);
+        var availSet = new HashSet<Held>(ReferenceEqualityComparer.Instance);
+        foreach (var h in hSell)
+        {
+            if (staged is not null && staged.Contains(h)) continue;
+            var onBoard = boardSet.Contains(h);
+            var onStash = !onBoard && stashSet.Contains(h);
+            if (!onBoard && !onStash) continue;
+            avail.Add((h, onBoard, h.Cells, SellValue(h)));
+            availSet.Add(h);
+        }
+        if (avail.Count == 0) return false;
+        var kCap = Math.Min(maxSells, avail.Count);
+
+        static int TopKGold(List<int> vals, int k)
+        {
+            vals.Sort((a, b) => b.CompareTo(a));
+            var sum = 0;
+            var lim = Math.Min(k, vals.Count);
+            for (var i = 0; i < lim; i++) sum += vals[i];
+            return sum;
+        }
+
+        // Skills need 0 space.
+        if (offer.Card.Type == "Skill")
+            return TopKGold(avail.Select(x => x.Value).ToList(), kCap) >= needGold;
+
+        // Duplicate-merge branch: requires >= 1 unstaged matching copy to remain unsold.
+        if (_config.MergeDuplicates && offer.Tier is not ("Diamond" or "Legendary")
+            && Array.IndexOf(RunData.TierOrder, offer.Tier) is var at and >= 0
+            && at + 1 < RunData.TierOrder.Length
+            && offer.Card.HasTier(RunData.TierOrder[at + 1]))
+        {
+            var mergeCopies = new List<Held>();
+            foreach (var h in _board.Concat(_stash))
+                if ((staged is null || !staged.Contains(h)) && h.Card.Id == offer.Card.Id && h.Tier == offer.Tier)
+                    mergeCopies.Add(h);
+            if (mergeCopies.Count > 0)
+            {
+                if (mergeCopies.Any(m => !availSet.Contains(m)))
+                {
+                    if (TopKGold(avail.Select(x => x.Value).ToList(), kCap) >= needGold) return true;
+                }
+                else
+                {
+                    var keep = mergeCopies.OrderBy(SellValue).First();
+                    var otherVals = avail.Where(x => !ReferenceEquals(x.Item, keep)).Select(x => x.Value).ToList();
+                    if (TopKGold(otherVals, Math.Min(maxSells, otherVals.Count)) >= needGold) return true;
+                }
+            }
+        }
+
+        // Board-space and stash-space 2D knapsack DP (k <= kCap <= WindowBuyMaxSells, f <= needSpace <= 3).
+        var boardUsed = 0;
+        foreach (var h in _board) if (staged is null || !staged.Contains(h)) boardUsed += h.Cells;
+        var stashUsed = 0;
+        foreach (var h in _stash) if (staged is null || !staged.Contains(h)) stashUsed += h.Cells;
+        var needBoard = Math.Max(0, offer.Cells - (_config.BoardCellsAt(_level) - boardUsed));
+        var needStash = Math.Max(0, offer.Cells - (StashCells - stashUsed));
+
+        bool CheckZone(bool targetBoard, int needSpace)
+        {
+            if (needSpace <= 0)
+                return TopKGold(avail.Select(x => x.Value).ToList(), kCap) >= needGold;
+            const int NegInf = -1_000_000_000;
+            var dp = new int[kCap + 1, needSpace + 1];
+            for (var k = 0; k <= kCap; k++)
+                for (var f = 0; f <= needSpace; f++)
+                    dp[k, f] = NegInf;
+            dp[0, 0] = 0;
+            for (var idx = 0; idx < avail.Count; idx++)
+            {
+                var item = avail[idx];
+                var df = item.OnBoard == targetBoard ? item.Cells : 0;
+                var dv = item.Value;
+                var kHi = Math.Min(kCap, idx + 1);
+                for (var k = kHi; k >= 1; k--)
+                {
+                    for (var f = 0; f <= needSpace; f++)
+                    {
+                        var prev = dp[k - 1, f];
+                        if (prev == NegInf) continue;
+                        var nf = Math.Min(needSpace, f + df);
+                        var cand = prev + dv;
+                        if (cand > dp[k, nf]) dp[k, nf] = cand;
+                    }
+                }
+            }
+            for (var k = 1; k <= kCap; k++)
+                if (dp[k, needSpace] >= needGold) return true;
+            return false;
+        }
+
+        return CheckZone(targetBoard: true, needBoard) || CheckZone(targetBoard: false, needStash);
+    }
+
+    /// <summary>Atomic staged-liquidation sub-loop (--window-buys): commits sell choices without mutating
+    /// _board/_stash/_gold until target is funded and fits, or cancels cleanly on "pass" (adding targetRaw
+    /// to cancelledThisDeal). Same day/hour (dtau=0), zero RNG, zero reroll option, sell_row=2.</summary>
+    private bool LiquidateForOffer(RunData.Merchant merchant, List<Offer> offers, Offer targetPriced, Offer targetRaw,
+                                   int rerolls, int baseCost, HashSet<Offer> cancelledThisDeal)
+    {
+        var hSell = SellableForWindowBuy();
+        if (!CanFundAndFit(targetPriced, hSell, staged: null, currentGold: _gold, maxSells: WindowBuyMaxSells))
+            throw new InvalidOperationException(
+                $"LiquidateForOffer entered for infeasible target {targetPriced.Card.Name}@{targetPriced.Tier} (price={targetPriced.Price}, gold={_gold})");
+
+        var staged = new List<Held>(WindowBuyMaxSells);
+        var stagedSet = new HashSet<Held>(ReferenceEqualityComparer.Instance);
+        var stagedGold = 0;
+
+        while (_gold + stagedGold < targetPriced.Price || !FitsAfterRemoving(targetPriced, stagedSet))
+        {
+            var remainingSlots = WindowBuyMaxSells - staged.Count;
+            if (remainingSlots <= 0)
+                throw new InvalidOperationException(
+                    $"LiquidateForOffer exhausted {WindowBuyMaxSells} staging slots without satisfying {targetPriced.Card.Name}@{targetPriced.Tier}");
+
+            var candSells = new List<Held>(hSell.Count);
+            var stageOptions = new List<DecisionOption>(hSell.Count + 1);
+            foreach (var h in hSell)
+            {
+                if (stagedSet.Contains(h)) continue;
+                stagedSet.Add(h);
+                var nextGold = _gold + stagedGold + SellValue(h);
+                var feasible = (nextGold >= targetPriced.Price && FitsAfterRemoving(targetPriced, stagedSet))
+                               || (remainingSlots - 1 > 0 && CanFundAndFit(targetPriced, hSell, stagedSet, nextGold, remainingSlots - 1));
+                stagedSet.Remove(h);
+                if (!feasible) continue;
+                candSells.Add(h);
+                stageOptions.Add(MakeSellOption(h, forceBind: true));
+            }
+            if (candSells.Count == 0)
+                throw new InvalidOperationException(
+                    $"LiquidateForOffer found 0 feasible sell candidates (staged={staged.Count}, target={targetPriced.Card.Name}@{targetPriced.Tier})");
+            stageOptions.Add(new DecisionOption("pass"));
+
+            int choice;
+            _window = new List<Offer> { targetPriced };
+            try
+            {
+                choice = Ask(new Decision("shop", stageOptions, merchant.Id)
+                {
+                    Refreshable = false,
+                    LiquidationTarget = targetPriced,
+                    StagedForSale = staged.ToList(),
+                    StagedGold = stagedGold,
+                });
+            }
+            finally
+            {
+                _window = null;
+            }
+
+            if (stageOptions[choice].Kind == "pass")
+            {
+                cancelledThisDeal.Add(targetRaw);
+                Interlocked.Increment(ref WindowBuyCancelled);
+                return false;
+            }
+
+            var picked = candSells[choice];
+            staged.Add(picked);
+            stagedSet.Add(picked);
+            stagedGold += SellValue(picked);
+        }
+
+        // Staged commit: execute staged sells sequentially before Acquire (staging itself was non-mutating and zero-RNG).
+        foreach (var h in staged)
+        {
+            if (!_board.Any(x => ReferenceEquals(x, h)) && !_stash.Any(x => ReferenceEquals(x, h)))
+            {
+                Interlocked.Increment(ref WindowBuySkippedMissingStaged);
+                continue;
+            }
+            PolicySell(h, () =>
+            {
+                var costNow = RerollPrice(baseCost);
+                var pricedNow = Priced(offers);
+                var optsNow = ShopOptions(pricedNow, rerolls, costNow, out _,
+                                          rawOffers: offers, cancelledThisDeal: cancelledThisDeal, out _, out _);
+                _window = pricedNow.Where(o => o.Price > _gold || !Fits(o.Card, o.Tier, o.Cells)).ToList();
+                return new Decision("shop", optsNow, merchant.Id) { Refreshable = true };
+            });
+        }
+        _window = null;
+
+        var rawIdx = offers.FindIndex(x => ReferenceEquals(x, targetRaw));
+        if (rawIdx < 0)
+        {
+            cancelledThisDeal.Add(targetRaw);
+            Interlocked.Increment(ref WindowBuyDynamicAborts);
+            return false;
+        }
+        var repriced = Priced(offers)[rawIdx];
+        if (_gold < repriced.Price || !Fits(repriced.Card, repriced.Tier, repriced.Cells))
+        {
+            cancelledThisDeal.Add(targetRaw);
+            Interlocked.Increment(ref WindowBuyDynamicAborts);
+            return false;
+        }
+        if (!Acquire(repriced.Card, repriced.Tier, enchantment: repriced.Enchantment, tiny: repriced.Tiny))
+        {
+            cancelledThisDeal.Add(targetRaw);
+            Interlocked.Increment(ref WindowBuyDynamicAborts);
+            return false;
+        }
+        offers.RemoveAt(rawIdx);
+        AddGold(-repriced.Price);
+        Note("bought", $"{repriced.Card.Name}@{repriced.Tier}");
+        if (_lastAcquired is { } bought) { _boughtThisVisit.Add(bought); Dispatch(RunTrigger.CardPurchased, subject: bought); }
+        _boughtDay.TryAdd(repriced.Card.Id, _day);
+        if (PostBuyPlace && PlacementProvider is not null) PlaceByProvider(allowRebalanceFallback: false);
+        Interlocked.Increment(ref WindowBuyAcquired);
+        return true;
     }
 
     /// <summary>Buys the offer that most improves the board in sparring, if any does.
@@ -1843,17 +3028,17 @@ public sealed partial class RunSimulator
     {
         while (true)
         {
-            var sellable = SellsHere ? _board.Concat(_stash).ToList() : new List<Held>();
+            var sellable = SellsHere ? SellableOutsideShop() : new List<Held>();
             var choice = Ask(new Decision("event_step", steps.Select(s => new DecisionOption(
                     "step", Encounter: Guid.TryParse((string?)s["Id"], out var id) ? id : null, Price: free ? 0 : StepCost(s)))
-                .Concat(sellable.Select(h => new DecisionOption("sell", h.Card.Id, h.Tier, SellValue(h)))).ToList()));
+                .Concat(sellable.Select(h => MakeSellOption(h))).ToList()));
             if (choice < steps.Count) return choice;
             PolicySell(sellable[choice - steps.Count], () =>
             {
-                var sellableNow = SellsHere ? _board.Concat(_stash).ToList() : new List<Held>();
+                var sellableNow = SellsHere ? SellableOutsideShop() : new List<Held>();
                 return new Decision("event_step", steps.Select(s => new DecisionOption(
                         "step", Encounter: Guid.TryParse((string?)s["Id"], out var id) ? id : null, Price: free ? 0 : StepCost(s)))
-                    .Concat(sellableNow.Select(h => new DecisionOption("sell", h.Card.Id, h.Tier, SellValue(h)))).ToList());
+                    .Concat(sellableNow.Select(h => MakeSellOption(h))).ToList());
             });
         }
     }
@@ -2312,11 +3497,12 @@ public sealed partial class RunSimulator
     private List<JObject> LevelUpOffers(int level)
     {
         if (!_data.LevelUpRewards.TryGetValue(level, out var query)) return new();
+        var rng = FullCrn ? new Random(Seeds.Of(_runSeed, Seeds.Stream.LevelUp, _day * 100L + level)) : _rng;
         var limit = (int?)J.At(query, "Limit", "Value") ?? 3;
         var groups = ((query["Groups"] as JArray) ?? new JArray()).OfType<JObject>()
             .Where(g => CardRules.Prerequisites(g["Prerequisites"], View())).ToList();
         if ((string?)query["SelectionMethod"] == "Random")
-            groups = groups.OrderBy(g => -Math.Log(1 - _rng.NextDouble()) / Math.Max(1, (int?)g["RandomWeight"] ?? 1)).ToList();
+            groups = groups.OrderBy(g => -Math.Log(1 - rng.NextDouble()) / Math.Max(1, (int?)g["RandomWeight"] ?? 1)).ToList();
         var offers = new List<JObject>();
         foreach (var group in groups)
         {
@@ -2329,7 +3515,7 @@ public sealed partial class RunSimulator
                 .Where(row => ((row["Heroes"] as JArray) ?? new JArray()).Select(h => (string?)h)
                     .Any(h => h == _config.Hero || h == "Common"))
                 .Where(row => offers.All(o => !ReferenceEquals(o, row)))
-                .OrderBy(_ => _rng.Next()).ToList();
+                .OrderBy(_ => rng.Next()).ToList();
             var take = Math.Min((int?)J.At(group, "Limit", "Value") ?? int.MaxValue, limit - offers.Count);
             offers.AddRange(rows.Take(take));
             if (offers.Count >= limit) break;
@@ -2612,17 +3798,21 @@ public sealed partial class RunSimulator
 
     // ---------- valuing and holding cards ----------
 
+    // [ORIGIN: HEURISTIC_PRIOR — scripted heuristic bot only]
     private const double BuyThreshold = 0.12;
 
+    // [ORIGIN: HEURISTIC_PRIOR — unvalidated prior; _target +0.6 bonus is bypassed under --rl-clean-targets, while Score() still ranks fallback Rebalance/commit Tier-3 when no placement provider is present]
     private static readonly Dictionary<string, double> TierWeight = new()
     {
         ["Bronze"] = 1.0, ["Silver"] = 1.35, ["Gold"] = 1.75, ["Diamond"] = 2.2, ["Legendary"] = 2.8,
     };
 
+    // [ORIGIN: HEURISTIC_PRIOR — _target +0.6 bonus is bypassed under --rl-clean-targets; Score() still ranks fallback Rebalance/commit Tier-3 when no placement provider is present]
     private double Score(RunData.CardMeta card, string tier)
         => (_prior.Share(card.Id, _day) + (_target.Contains(card.Id) ? 0.6 : 0))
            * TierWeight.GetValueOrDefault(tier, 1);
 
+    // [ORIGIN: HEURISTIC_PRIOR — x1.25 enchant, +0.05 gains; _target +0.6 bonus is bypassed under --rl-clean-targets, while Score() still ranks fallback Rebalance/commit Tier-3 when no placement provider is present]
     private double Score(Held held)
         => Score(held.Card, held.Tier) * (held.Enchantment is null ? 1 : 1.25)
            + (held.Gains.Count > 0 ? 0.05 : 0);
@@ -2685,7 +3875,7 @@ public sealed partial class RunSimulator
                 Dispatch(RunTrigger.CardSelected, subject: have);
                 return true;
             }
-            var skill = new Held { Card = card, Tier = tier };
+            var skill = new Held { Card = card, Tier = tier, Uid = _nextHeldUid++ };
             _skills.Add(skill);
             _lastAcquired = skill;  // Catalytic Converter: "when you buy a skill"
             if (!spawned) Dispatch(RunTrigger.CardSelected, subject: skill);
@@ -2755,6 +3945,7 @@ public sealed partial class RunSimulator
             if (StashFree < added.Cells) return false;
             _stash.Add(added);
         }
+        added.Uid = _nextHeldUid++;
         _lastAcquired = added;
         if (!spawned)
         {
@@ -2779,6 +3970,7 @@ public sealed partial class RunSimulator
 
     private List<RunData.CombatEncounter> OfferMonsters()
     {
+        var rng = FullCrn ? new Random(Seeds.Of(_runSeed, Seeds.Stream.MonsterPick, _day * 100L + _hour)) : _rng;
         if (_config.MonsterListsFor(_day) is { } lists)
         {
             var dealt = new List<RunData.CombatEncounter>();
@@ -2786,7 +3978,7 @@ public sealed partial class RunSimulator
             {
                 var from = list.Where(m => _data.CombatsById.ContainsKey(m.Key) && dealt.All(x => x.Id != m.Key)).ToList();
                 if (from.Count == 0) continue;
-                var roll = _rng.NextDouble() * from.Sum(m => m.Value);
+                var roll = rng.NextDouble() * from.Sum(m => m.Value);
                 var k = 0;
                 while (k < from.Count - 1 && (roll -= from[k].Value) > 0) k++;
                 dealt.Add(_data.CombatsById[from[k].Key]);
@@ -2806,11 +3998,11 @@ public sealed partial class RunSimulator
             {
                 var pool = _data.Combats.Where(c => slots[k].Contains(c.Name) && picked.All(x => x is null || x.Name != c.Name))
                                         .GroupBy(c => c.Name).Select(g => g.First()).ToList();
-                if (pool.Count > 0) picked[k] = pool[_rng.Next(pool.Count)];
+                if (pool.Count > 0) picked[k] = pool[rng.Next(pool.Count)];
             }
             return picked.OfType<RunData.CombatEncounter>().ToList();
         }
-        var wanted = _config.MonsterLevelsFor(_day, _rng)
+        var wanted = _config.MonsterLevelsFor(_day, rng)
                      ?? Enumerable.Range(0, 3).Select(step => levels.Where(l => l <= _day + step).DefaultIfEmpty(levels.Min()).Max()).ToArray();
         var choices = new List<RunData.CombatEncounter>();
         foreach (var level in wanted)
@@ -2819,7 +4011,7 @@ public sealed partial class RunSimulator
             var fresh = _data.Combats.Where(c => c.Level == level && choices.All(x => x.Id != c.Id)).ToList();
             var pool = fresh.Where(c => _config.MonsterOnDay(c.Name, _day)).ToList();
             if (pool.Count == 0) pool = fresh;
-            if (pool.Count > 0) choices.Add(pool[_rng.Next(pool.Count)]);
+            if (pool.Count > 0) choices.Add(pool[rng.Next(pool.Count)]);
         }
         return choices;
     }
@@ -2850,7 +4042,7 @@ public sealed partial class RunSimulator
         Dispatch(RunTrigger.EncounterSelected,
                  encounter: new CombatEngine.EncounterInfo(new HashSet<string>(), pick.Id, "CombatEncounter", pick.Tier));
         BeforeFight();
-        var fight = Fight(Monster(pick), Crn ? MonsterFightSeed() : _seedCounter++, keep: true);
+        var fight = Fight(Monster(pick), UseCrn ? MonsterFightSeed() : _seedCounter++, keep: true);
         _today[hour ? "pve" : "eventFight"] = pick.Name;
         // The Temple's trap room and guardians: fights of an expedition outside the monster hour.
         if (hour && _hour >= 1 && _hour <= _config.HourPlan.Length && _config.HourPlan[_hour - 1] != "pve") Note("eventFights", pick.Name);
@@ -2870,13 +4062,14 @@ public sealed partial class RunSimulator
     /// <summary>A won monster offers cards from its own board at its tiers; one is taken free.</summary>
     private void Loot(MonsterSpec monster)
     {
+        var rng = FullCrn ? new Random(Seeds.Of(_runSeed, Seeds.Stream.Loot, _day * 100L + _hour)) : _rng;
         var cards = monster.Board.Concat(monster.Skills)
             .Where(e => _data.Cards.ContainsKey(e.TemplateId))
             // Eight Arm Davvy's Cutlasses are Tiny on his board and in players' stashes (101 such in the S20 pool).
             .Select(e => (Card: _data.Cards[e.TemplateId], Tier: e.Tier.ToString(), Enchantment: e.Enchantment?.ToString(),
                           Tiny: e.Attributes?.GetValueOrDefault(ECardAttributeType.Tiny) > 0))
             .GroupBy(c => c.Card.Id).Select(g => g.First())
-            .OrderBy(_ => _rng.Next()).Take(_config.LootChoices).ToList();
+            .OrderBy(_ => rng.Next()).Take(_config.LootChoices).ToList();
         if (Policy is not null)
         {
             TakeOffersByPolicy("loot", cards.Select(c => new Offer(c.Card, c.Tier, 0, c.Enchantment) { Tiny = c.Tiny }).ToList(), free: true, multiple: false);
@@ -2897,10 +4090,12 @@ public sealed partial class RunSimulator
             Note("gained", $"loot {best.Card!.Name}@{best.Tier}");
     }
 
-    private Combatant? Monster(RunData.CombatEncounter encounter)
+    private Combatant Monster(RunData.CombatEncounter encounter)
     {
-        var spec = _repo.Monsters.FirstOrDefault(m => m.Id == encounter.MonsterId);
-        return spec is null ? null : Program.BuildCombatant(_repo, spec, ECombatantId.Opponent);
+        var spec = _repo.Monsters.FirstOrDefault(m => m.Id == encounter.MonsterId)
+            ?? throw new InvalidOperationException(
+                $"Missing MonsterSpec {encounter.MonsterId} for CombatEncounter '{encounter.Name}' ({encounter.Id}) on day={_day} hour={_hour}");
+        return Program.BuildCombatant(_repo, spec, ECombatantId.Opponent);
     }
 
     /// <summary>Experience from a lost monster fight. The server's combat message lists the
@@ -2923,7 +4118,16 @@ public sealed partial class RunSimulator
 
     private void Pvp()
     {
-        BeforeFight(pvp: true);
+        if (SparringPostTrigger)
+        {
+            Dispatch(RunTrigger.EncounterSelected,
+                     encounter: new CombatEngine.EncounterInfo(new HashSet<string>(), null, "PvpEncounter"));
+            BeforeFight(pvp: true);
+        }
+        else
+        {
+            BeforeFight(pvp: true);
+        }
         if (!_dry)
         {
             OnPvp?.Invoke(Capture());
@@ -2931,7 +4135,7 @@ public sealed partial class RunSimulator
         }
         if (TrackPotential) (Potential, PotentialWins) = (Strength(), _strengthWins);
         Snapshot();
-        var ghost = Crn ? _ghosts.Pick(_day, new Random(Seeds.Of(_runSeed, Seeds.Stream.Pvp, _day))) : _ghosts.Pick(_day, _rng);
+        var ghost = UseCrn ? _ghosts.Pick(_day, new Random(Seeds.Of(_runSeed, Seeds.Stream.Pvp, _day))) : _ghosts.Pick(_day, _rng);
         if (PlayPvpStop)
         {
             // sandbox play: the person sees the opponent before the fight, as live (its one option fights).
@@ -2939,10 +4143,19 @@ public sealed partial class RunSimulator
             Ask(new Decision("pvp", new List<DecisionOption> { new("fight") }));
             PlayPvpGhost = null;
         }
-        Dispatch(RunTrigger.EncounterSelected,
-                 encounter: new CombatEngine.EncounterInfo(new HashSet<string>(), null, "PvpEncounter"));
+        if (!SparringPostTrigger)
+            Dispatch(RunTrigger.EncounterSelected,
+                     encounter: new CombatEngine.EncounterInfo(new HashSet<string>(), null, "PvpEncounter"));
         var fight = Fight(GhostPool.Build(_repo, ghost, ECombatantId.Opponent, "ghost"),
-                          Crn ? Seeds.Of(_runSeed, Seeds.Stream.PvpFight, _day) : _seedCounter++, keep: true);
+                          UseCrn ? Seeds.Of(_runSeed, Seeds.Stream.PvpFight, _day) : _seedCounter++, keep: true);
+        if (!_dry && !InPrefixReplay && !CommitBootstrapPending && TrackPotential && _strengthWins.Fights > 0)
+        {
+            var qs = _strengthWins.Won / (double)_strengthWins.Fights;
+            var diff = (fight.Won ? 1.0 : 0.0) - qs;
+            SlotPvpWonMinusSparringSum += diff;
+            SlotPvpFightCount++;
+            RecordPvpSparringDiff(diff);
+        }
         CountFight(pve: false, fight.Won);
         Dispatch(RunTrigger.FightEnded, pve: false, won: fight.Won);
         _today["pvpOpponent"] = ghost.Hero;
@@ -2987,7 +4200,8 @@ public sealed partial class RunSimulator
     /// counters stays (Cooking Mallet counts uses across fights).</param>
     private (bool Won, double Damage) Fight(Combatant? opponent, int seed, bool keep = false)
     {
-        if (opponent is null) return (true, 1);
+        if (opponent is null)
+            throw new InvalidOperationException($"Fight called with null opponent on day={_day} hour={_hour}");
         var cards = keep ? new List<(CardInstance Card, Held Held)>() : null;
         var player = PlayerCombatant(cards);
         var run = new RunContext { Day = (uint)_day, Player = player, Opponent = opponent };
@@ -3173,7 +4387,9 @@ public sealed partial class RunSimulator
     }
 
     /// <summary>Aim at a real late board of the hero: a random one at the start, then the
-    /// one sharing most cards with what is already held (players pivot).</summary>
+    /// one sharing most cards with what is already held (players pivot).
+    /// When RlCleanTargets is true, consumes the exact same 0-or-1 _rng.Next() draw as legacy
+    /// (tracking _hadLegacyTarget for the bestOverlap==0 branch) while keeping _target and _targetOrder empty.</summary>
     private void Retarget(bool initial)
     {
         if (_prior.LateBoards.Count == 0) return;
@@ -3190,9 +4406,17 @@ public sealed partial class RunSimulator
             var ahead = _prior.Boards.Where(b => b.Day >= _day + 1 && b.Day <= _day + 3).ToList();
             if (ahead.Count == 0) ahead = _prior.LateBoards;
             var bestOverlap = ahead.Max(b => b.Items.Count(c => held.Contains(c.Id)));
-            if (bestOverlap == 0 && _target.Count > 0) return;
+            var hasTarget = RlCleanTargets ? _hadLegacyTarget : _target.Count > 0;
+            if (bestOverlap == 0 && hasTarget) return;
             var best = ahead.Where(b => b.Items.Count(c => held.Contains(c.Id)) == bestOverlap).ToList();
             board = best[_rng.Next(best.Count)];
+        }
+        _hadLegacyTarget = board.Items.Any() || board.Skills.Any();
+        if (RlCleanTargets)
+        {
+            _target.Clear();
+            _targetOrder.Clear();
+            return;
         }
         _targetOrder = board.Items.OrderBy(c => c.Position).Select(c => c.Id).ToList();
         _target = board.Items.Concat(board.Skills).Select(c => c.Id).ToHashSet();
@@ -3219,6 +4443,400 @@ public sealed partial class RunSimulator
         _today["socketsWanted"] = _sockets.All.Count(e => arranged.Any(p => p.Socket <= e.Socket
             && e.Socket < p.Socket + p.Held.Cells && Wants(e.Effect, p.Held)));
         if (Policy is null) _today["sparring"] = Math.Round(Strength(), 3);
+    }
+
+    // ---------- empty-stack RunDaySnapshot (Chronos-WGPI fast fork) ----------
+
+    public sealed class RunDaySnapshot
+    {
+        public int Version { get; set; } = 2;
+        public bool FullCrn { get; set; }
+        public int Day { get; set; }
+        public int Hour { get; set; }
+        public int RunSeed { get; set; }
+        public int SeedCounter { get; set; }
+        public int Gold { get; set; }
+        public int Level { get; set; }
+        public int Xp { get; set; }
+        public int Income { get; set; }
+        public int HealthMax { get; set; }
+        public int HealthMaxToday { get; set; }
+        public int HealthMaxThisHour { get; set; }
+        public int Regen { get; set; }
+        public int Prestige { get; set; }
+        public int Wins { get; set; }
+        public int Losses { get; set; }
+        public bool FatesUsed { get; set; }
+        public bool Over { get; set; }
+        public string Outcome { get; set; } = "timeout";
+        public double Potential { get; set; }
+        public int PotentialWinsWon { get; set; }
+        public int PotentialWinsFights { get; set; }
+        public int StrengthWinsWon { get; set; }
+        public int StrengthWinsFights { get; set; }
+        public int StartType { get; set; }
+        public int ShopVisitDay { get; set; } = -1;
+        public int ShopVisitHour { get; set; } = -1;
+        public int ShopVisitCount { get; set; } = -1;
+        public int MonsterFightsDay { get; set; } = -1;
+        public int MonsterFightsHour { get; set; } = -1;
+        public int MonsterFightsCount { get; set; }
+        public int[] Counters { get; set; } = new int[16];
+        public List<HeldSnapshot> Board { get; set; } = new();
+        public List<HeldSnapshot> Stash { get; set; } = new();
+        public List<HeldSnapshot> Skills { get; set; } = new();
+        public List<SocketSnapshot> Sockets { get; set; } = new();
+        public List<PlacedSnapshot>? Placed { get; set; }
+        public List<Guid> Excluded { get; set; } = new();
+        public List<Guid> VisitedSingle { get; set; } = new();
+        public List<Guid> Target { get; set; } = new();
+        public List<Guid> TargetOrder { get; set; } = new();
+        public bool? HadLegacyTarget { get; set; }
+        public List<int> LevelUpsDue { get; set; } = new();
+        public List<Guid>? Withheld { get; set; }
+        public int WithheldUntilDay { get; set; } = int.MaxValue;
+        public bool WithholdBlindPool { get; set; } = false;
+        public Dictionary<Guid, int> FirstSeenDay { get; set; } = new();
+        public Dictionary<Guid, int> BoughtDay { get; set; } = new();
+        public int NextHeldUid { get; set; }
+        public int CommitUid { get; set; }
+        public int CommitUntilDay { get; set; }
+    }
+
+    public sealed class HeldSnapshot
+    {
+        public int Uid { get; set; }
+        public Guid CardId { get; set; }
+        public string Tier { get; set; } = "Bronze";
+        public string? Enchantment { get; set; }
+        public int TemporaryEnchantment { get; set; }
+        public string? EnchantmentBefore { get; set; }
+        public Dictionary<int, int>? Deltas { get; set; }
+        public Dictionary<int, int>? DayDeltas { get; set; }
+        public Dictionary<int, int>? HourDeltas { get; set; }
+        public List<int>? Tags { get; set; }
+    }
+
+    public sealed class SocketSnapshot
+    {
+        public int Socket { get; set; }
+        public Guid CardId { get; set; }
+        public string Tier { get; set; } = "Bronze";
+        public int? Note { get; set; }
+    }
+
+    public sealed class PlacedSnapshot
+    {
+        public int BoardIndex { get; set; }
+        public int Socket { get; set; }
+    }
+
+    private static readonly JsonSerializerSettings SnapshotJsonSettings = new()
+    {
+        NullValueHandling = NullValueHandling.Ignore,
+    };
+
+    private RunDaySnapshot? _currentDaySnapshot;
+    private byte[]? _currentDaySnapshotJson;
+    private readonly List<int> _dayActions = new();
+
+    public RunDaySnapshot? CurrentDaySnapshot => _currentDaySnapshot;
+    public RunDaySnapshot? StartFromSnapshot { get; set; }
+
+    public byte[] GetCurrentDaySnapshotJsonBytes()
+    {
+        if (_currentDaySnapshot is null)
+            throw new InvalidOperationException("No current day snapshot available");
+        return _currentDaySnapshotJson ??= System.Text.Encoding.UTF8.GetBytes(
+            JsonConvert.SerializeObject(_currentDaySnapshot, SnapshotJsonSettings));
+    }
+
+    public int[] GetCurrentDayActions() => _dayActions.ToArray();
+
+    public static RunDaySnapshot DeserializeDaySnapshot(byte[] jsonBytes)
+    {
+        var json = System.Text.Encoding.UTF8.GetString(jsonBytes);
+        return JsonConvert.DeserializeObject<RunDaySnapshot>(json, SnapshotJsonSettings)
+            ?? throw new InvalidDataException("Failed to deserialize RunDaySnapshot (null result)");
+    }
+
+    private static HeldSnapshot CaptureHeld(Held h) => new()
+    {
+        Uid = h.Uid,
+        CardId = h.Card.Id,
+        Tier = h.Tier,
+        Enchantment = h.Enchantment,
+        TemporaryEnchantment = (int)h.TemporaryEnchantment,
+        EnchantmentBefore = h.EnchantmentBefore,
+        Deltas = h.Deltas.Count == 0 ? null : h.Deltas.ToDictionary(kv => (int)kv.Key, kv => kv.Value),
+        DayDeltas = h.DayDeltas.Count == 0 ? null : h.DayDeltas.ToDictionary(kv => (int)kv.Key, kv => kv.Value),
+        HourDeltas = h.HourDeltas.Count == 0 ? null : h.HourDeltas.ToDictionary(kv => (int)kv.Key, kv => kv.Value),
+        Tags = h.Tags.Count == 0 ? null : h.Tags.Select(t => (int)t).OrderBy(x => x).ToList(),
+    };
+
+    private Held RestoreHeld(HeldSnapshot s)
+    {
+        if (!_data.Cards.TryGetValue(s.CardId, out var meta))
+            throw new InvalidDataException($"RunDaySnapshot references unknown card {s.CardId}");
+        var h = new Held
+        {
+            Uid = s.Uid,
+            Card = meta,
+            Tier = s.Tier,
+            Enchantment = s.Enchantment,
+            TemporaryEnchantment = (Lasting)s.TemporaryEnchantment,
+            EnchantmentBefore = s.EnchantmentBefore,
+        };
+        if (s.Deltas is not null)
+            foreach (var (k, v) in s.Deltas) h.Deltas[(ECardAttributeType)k] = v;
+        if (s.DayDeltas is not null)
+            foreach (var (k, v) in s.DayDeltas) h.DayDeltas[(ECardAttributeType)k] = v;
+        if (s.HourDeltas is not null)
+            foreach (var (k, v) in s.HourDeltas) h.HourDeltas[(ECardAttributeType)k] = v;
+        if (s.Tags is not null)
+            foreach (var t in s.Tags) h.Tags.Add((ECardTag)t);
+        return h;
+    }
+
+    private RunDaySnapshot CaptureDaySnapshot()
+    {
+        if (!FullCrn)
+            throw new InvalidOperationException("RunDaySnapshot requires FullCrn=true");
+        List<PlacedSnapshot>? placed = null;
+        if (_placed is not null)
+        {
+            var list = new List<PlacedSnapshot>(_placed.Count);
+            var allPresent = true;
+            foreach (var (h, sock) in _placed)
+            {
+                var idx = _board.FindIndex(b => ReferenceEquals(b, h));
+                if (idx >= 0) list.Add(new PlacedSnapshot { BoardIndex = idx, Socket = sock });
+                else { allPresent = false; break; }
+            }
+            if (allPresent) placed = list;
+        }
+        return new RunDaySnapshot
+        {
+            Version = 2,
+            FullCrn = true,
+            Day = _day,
+            Hour = _hour,
+            RunSeed = _runSeed,
+            SeedCounter = _seedCounter,
+            Gold = _gold,
+            Level = _level,
+            Xp = _xp,
+            Income = _income,
+            HealthMax = _healthMax,
+            HealthMaxToday = _healthMaxToday,
+            HealthMaxThisHour = _healthMaxThisHour,
+            Regen = _regen,
+            Prestige = _prestige,
+            Wins = _wins,
+            Losses = _losses,
+            FatesUsed = _fatesUsed,
+            Over = _over,
+            Outcome = _outcome,
+            Potential = Potential,
+            PotentialWinsWon = PotentialWins.Won,
+            PotentialWinsFights = PotentialWins.Fights,
+            StrengthWinsWon = _strengthWins.Won,
+            StrengthWinsFights = _strengthWins.Fights,
+            StartType = StartType,
+            ShopVisitDay = _shopVisit.Day,
+            ShopVisitHour = _shopVisit.Hour,
+            ShopVisitCount = _shopVisit.Visit,
+            MonsterFightsDay = _monsterFights.Day,
+            MonsterFightsHour = _monsterFights.Hour,
+            MonsterFightsCount = _monsterFights.Fights,
+            Counters = (int[])_counters.Clone(),
+            Board = _board.Select(CaptureHeld).ToList(),
+            Stash = _stash.Select(CaptureHeld).ToList(),
+            Skills = _skills.Select(CaptureHeld).ToList(),
+            Sockets = _sockets.All.Select(p => new SocketSnapshot
+            {
+                Socket = p.Socket,
+                CardId = p.Effect.Card.Id,
+                Tier = p.Effect.Tier,
+                Note = p.Effect.Note,
+            }).ToList(),
+            Placed = placed,
+            Excluded = _excluded.OrderBy(g => g).ToList(),
+            VisitedSingle = _visitedSingle.OrderBy(g => g).ToList(),
+            Target = _target.OrderBy(g => g).ToList(),
+            TargetOrder = _targetOrder.ToList(),
+            HadLegacyTarget = RlCleanTargets ? _hadLegacyTarget : null,
+            LevelUpsDue = _levelUpsDue.ToList(),
+            Withheld = Withheld is null ? null : Withheld.OrderBy(g => g).ToList(),
+            WithheldUntilDay = WithheldUntilDay,
+            WithholdBlindPool = WithholdBlindPool,
+            FirstSeenDay = new Dictionary<Guid, int>(_firstSeenDay),
+            BoughtDay = new Dictionary<Guid, int>(_boughtDay),
+            NextHeldUid = _nextHeldUid,
+            CommitUid = CommitUid,
+            CommitUntilDay = CommitUntilDay,
+        };
+    }
+
+    private int RestoreFromSnapshot(RunDaySnapshot snap)
+    {
+        if (!FullCrn)
+            throw new InvalidOperationException("RunDaySnapshot requires FullCrn=true");
+        if (snap is null) throw new ArgumentNullException(nameof(snap));
+        if (snap.Version != 2)
+            throw new InvalidDataException($"Unsupported RunDaySnapshot version {snap.Version}");
+        if (!snap.FullCrn)
+            throw new InvalidOperationException("RunDaySnapshot requires FullCrn=true");
+        if (snap.Over)
+            throw new InvalidDataException("Cannot restore RunDaySnapshot from a finished run (Over=true)");
+        if (snap.Day < 1 || snap.Day > _config.MaxDays)
+            throw new InvalidDataException($"Invalid RunDaySnapshot day {snap.Day}");
+        if (snap.Counters is null || snap.Counters.Length != _counters.Length)
+            throw new InvalidDataException($"Invalid RunDaySnapshot counters length {snap.Counters?.Length}");
+
+        _day = snap.Day;
+        _hour = snap.Hour;
+        _runSeed = snap.RunSeed;
+        _seedCounter = snap.SeedCounter;
+        _gold = snap.Gold;
+        _level = snap.Level;
+        _xp = snap.Xp;
+        _income = snap.Income;
+        _healthMax = snap.HealthMax;
+        _healthMaxToday = snap.HealthMaxToday;
+        _healthMaxThisHour = snap.HealthMaxThisHour;
+        _regen = snap.Regen;
+        _prestige = snap.Prestige;
+        _wins = snap.Wins;
+        _losses = snap.Losses;
+        _fatesUsed = snap.FatesUsed;
+        _over = snap.Over;
+        _outcome = snap.Outcome ?? "timeout";
+        Potential = snap.Potential;
+        PotentialWins = (snap.PotentialWinsWon, snap.PotentialWinsFights);
+        _strengthWins = (snap.StrengthWinsWon, snap.StrengthWinsFights);
+        StartType = snap.StartType;
+        _shopVisit = (snap.ShopVisitDay, snap.ShopVisitHour, snap.ShopVisitCount);
+        _monsterFights = (snap.MonsterFightsDay, snap.MonsterFightsHour, snap.MonsterFightsCount);
+        Array.Copy(snap.Counters, _counters, _counters.Length);
+
+        _board.Clear();
+        foreach (var hs in snap.Board) _board.Add(RestoreHeld(hs));
+        _stash.Clear();
+        foreach (var hs in snap.Stash) _stash.Add(RestoreHeld(hs));
+        _skills.Clear();
+        foreach (var hs in snap.Skills) _skills.Add(RestoreHeld(hs));
+
+        if (snap.NextHeldUid > 0)
+        {
+            var seenUids = new HashSet<int>(_board.Count + _stash.Count + _skills.Count);
+            foreach (var h in _board.Concat(_stash).Concat(_skills))
+            {
+                if (h.Uid < 1 || h.Uid >= snap.NextHeldUid || !seenUids.Add(h.Uid))
+                    throw new InvalidDataException(
+                        $"RunDaySnapshot invalid/duplicate Held.Uid={h.Uid} for NextHeldUid={snap.NextHeldUid}");
+            }
+            _nextHeldUid = snap.NextHeldUid;
+        }
+        else
+        {
+            foreach (var h in _board.Concat(_stash).Concat(_skills))
+                if (h.Uid != 0)
+                    throw new InvalidDataException($"RunDaySnapshot has NextHeldUid=0 but non-zero Held.Uid={h.Uid}");
+            _nextHeldUid = 1;
+            foreach (var h in _board) h.Uid = _nextHeldUid++;
+            foreach (var h in _stash) h.Uid = _nextHeldUid++;
+            foreach (var h in _skills) h.Uid = _nextHeldUid++;
+        }
+
+        if (snap.CommitUid < 0 || (snap.CommitUid > 0 && snap.CommitUntilDay <= 0))
+            throw new InvalidDataException($"RunDaySnapshot invalid CommitUid={snap.CommitUid} CommitUntilDay={snap.CommitUntilDay}");
+        CommitUid = snap.CommitUid;
+        CommitUntilDay = snap.CommitUntilDay;
+        CommitRootAction = -1;
+        _commitRootPending = null;
+        CommitKeptPastHold = false;
+
+        _sockets = new SocketBoard();
+        foreach (var ss in snap.Sockets)
+        {
+            if (ss.Socket < 0 || ss.Socket >= SocketBoard.Count)
+                throw new InvalidDataException($"Invalid socket index {ss.Socket} in RunDaySnapshot");
+            if (!_data.SocketEffects.TryGetValue(ss.CardId, out var effect))
+                throw new InvalidDataException($"Unknown socket effect {ss.CardId} in RunDaySnapshot");
+            _sockets.Sockets[ss.Socket] = new SocketBoard.Effect(effect, ss.Tier, ss.Note);
+        }
+
+        if (snap.Placed is not null)
+        {
+            _placed = new List<(Held Held, int Socket)>(snap.Placed.Count);
+            foreach (var p in snap.Placed)
+            {
+                if (p.BoardIndex < 0 || p.BoardIndex >= _board.Count)
+                    throw new InvalidDataException($"Invalid placed board index {p.BoardIndex} in RunDaySnapshot");
+                if (p.Socket < 0 || p.Socket >= SocketBoard.Count)
+                    throw new InvalidDataException($"Invalid placed socket {p.Socket} in RunDaySnapshot");
+                _placed.Add((_board[p.BoardIndex], p.Socket));
+            }
+        }
+        else _placed = null;
+
+        _excluded.Clear();
+        _excluded.UnionWith(snap.Excluded);
+        _visitedSingle.Clear();
+        _visitedSingle.UnionWith(snap.VisitedSingle);
+        _hadLegacyTarget = snap.HadLegacyTarget ?? (snap.Target.Count > 0);
+        if (RlCleanTargets)
+        {
+            _target = new HashSet<Guid>();
+            _targetOrder = new List<Guid>();
+        }
+        else
+        {
+            _target = new HashSet<Guid>(snap.Target);
+            _targetOrder = new List<Guid>(snap.TargetOrder);
+        }
+
+        _levelUpsDue.Clear();
+        foreach (var lv in snap.LevelUpsDue) _levelUpsDue.Enqueue(lv);
+
+        Withheld = snap.Withheld is null ? null : new HashSet<Guid>(snap.Withheld);
+        WithheldUntilDay = snap.WithheldUntilDay;
+        WithholdBlindPool = WithholdBlindPool || snap.WithholdBlindPool;
+
+        _firstSeenDay.Clear();
+        foreach (var kv in snap.FirstSeenDay) _firstSeenDay[kv.Key] = kv.Value;
+        _boughtDay.Clear();
+        foreach (var kv in snap.BoughtDay) _boughtDay[kv.Key] = kv.Value;
+
+        _offeredToday.Clear();
+        _replacementSet = null;
+        _boughtThisVisit.Clear();
+        _visits.Clear();
+        _stepChain.Clear();
+        _window = null;
+        _lastAcquired = null;
+        _rerollEncounters = false;
+        _visitDepth = 0;
+        _eventNesting = 0;
+        _dealerTier = null;
+        _merchantPage = null;
+        _openEncounter = null;
+        _openRow = null;
+        _pageSelf = null;
+        _leftmostOverride = null;
+        _sellCandidates = null;
+        _saleLayout = null;
+        _saleBoard = null;
+
+        _sparringDay = -1;
+        _sparring.Clear();
+        _rng = new Random(Seeds.Of(_runSeed, Seeds.Stream.HourRng, snap.Day * 100L));
+        _intuition = new Random(Seeds.Of(_runSeed, Seeds.Stream.Intuition, snap.Day));
+        _spawn = new SpawnQuery(_data, _rng);
+        InstallTransforms();
+        ObservePotentialBoard?.Invoke(this);
+        return snap.Day;
     }
 }
 

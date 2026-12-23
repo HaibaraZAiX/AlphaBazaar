@@ -27,6 +27,9 @@ public sealed class LiveWorld : IDisposable
     public readonly bool Crn;
     public readonly bool SellTargets;
     public readonly bool OptEnt;
+    public readonly int PoolCards;
+    public readonly int PoolSamples;
+    public readonly bool PoolDedupCard;
     public readonly IPlacementProvider? PlacementProvider;
     private readonly IDisposable? _placementDisposable;
     /// <summary>Every encounter a level's reward query can deal (to tell a level-up page from its reward's).</summary>
@@ -46,20 +49,30 @@ public sealed class LiveWorld : IDisposable
         Crn = args.Contains("--crn");
         SellTargets = args.Contains("--sell-targets");
         OptEnt = args.Contains("--opt-ent") || SellTargets;
+        PoolCards = int.TryParse(Entry.Arg(args, "--pool-cards"), out var pkArg) && pkArg > 0 ? pkArg : EnvServer.Encoder.DefaultPoolCards;
+        PoolSamples = int.TryParse(Entry.Arg(args, "--pool-samples"), out var psArg) && psArg > 0 ? psArg : EncounterPools.DefaultSamples;
+        PoolDedupCard = args.Contains("--pool-dedup-card");
         GhostsPath = Need("--ghosts");
         SparringPath = Need("--sparring-copies");
         TiersPath = Need("--encounter-tiers");
         if (!File.Exists(TiersPath)) throw new FileNotFoundException(TiersPath);
         const BindingFlags any = BindingFlags.NonPublic | BindingFlags.Static;
-        var world = typeof(EnvServer).GetMethod("World", any)!
-            .Invoke(null, new object?[] { dbPath, GhostsPath, Hero, Split, EvalFrom, TiersPath })!;
+        var worldMethod = typeof(EnvServer).GetMethod("World", any)!;
+        var worldArgs = worldMethod.GetParameters().Length >= 7
+            ? new object?[] { dbPath, GhostsPath, Hero, Split, EvalFrom, TiersPath, null }
+            : new object?[] { dbPath, GhostsPath, Hero, Split, EvalFrom, TiersPath };
+        var world = worldMethod.Invoke(null, worldArgs)!;
         (Data, Opponents, Prior, Config, Vocab) = ((RunData, GhostPool, Prior, RunConfig, Dictionary<Guid, int>))world;
         // The policy's vocabulary is the one it was trained with: ids numbered from that GameData. A newer GameData (the
         // live client's) can add ids, and one added id renumbers every id sorted after it; ids it does not know are 0,
         // as env-server writes any unknown id.
         VocabDb = Entry.Arg(args, "--vocab-db") ?? dbPath;
         if (VocabDb != dbPath) Vocab = EnvServer.Vocabulary(VocabDb);
-        Sparring = (GhostPool)typeof(EnvServer).GetMethod("Weighted", any)!.Invoke(null, new object?[] { GhostsPath, SparringPath, EvalFrom })!;
+        var weightedMethod = typeof(EnvServer).GetMethod("Weighted", any)!;
+        var weightedArgs = weightedMethod.GetParameters().Length >= 4
+            ? new object?[] { GhostsPath, SparringPath, EvalFrom, null }
+            : new object?[] { GhostsPath, SparringPath, EvalFrom };
+        Sparring = (GhostPool)weightedMethod.Invoke(null, weightedArgs)!;
         // Live only: how many pool boards Phi (Strength) fights each day. Training keeps RunSimulator's default (3);
         // live can afford more, which makes the policy's Phi input a steadier estimate.
         if (Entry.Arg(args, "--sparring-partners") is { } partners) RunSimulator.SparringPartners = int.Parse(partners);
@@ -108,14 +121,17 @@ public sealed class LiveWorld : IDisposable
     /// <summary>env-server's encoder with the eval flags: positions, Phi, extras, Fates, pools.</summary>
     internal EnvServer.Encoder NewEncoder()
     {
-        var encoder = new EnvServer.Encoder(Vocab, Hero, Data) { Positions = true, Phi = true, Extras = true, Fates = true };
-        encoder.Pools = new EncounterPools(Data, Hero, encoder.Features);
+        var encoder = new EnvServer.Encoder(Vocab, Hero, Data) { Positions = true, Phi = true, Extras = true, Fates = true, PoolCards = PoolCards };
+        var monstersById = new Dictionary<Guid, MonsterSpec>(Repo.Monsters.Count);
+        foreach (var m in Repo.Monsters)
+            if (m.Id != Guid.Empty) monstersById.TryAdd(m.Id, m);
+        encoder.Pools = new EncounterPools(Data, Hero, encoder.Features, samples: PoolSamples, dedupCard: PoolDedupCard, monstersById: monstersById);
         return encoder;
     }
 
     /// <summary>env-server's record size with the eval flags (header record_bytes).</summary>
-    public static int RecordBytes => EnvServer.Record.Bytes + EnvServer.E * 4 + (EnvServer.E * EnvServer.Encoder.XE + EnvServer.O * EnvServer.Encoder.XO) * 4
-                                     + EnvServer.O * EncounterPools.PL * 4 + EnvServer.O * EnvServer.Encoder.PoolCards * 12;
+    public int RecordBytes => EnvServer.Record.Bytes + EnvServer.E * 4 + (EnvServer.E * EnvServer.Encoder.XE + EnvServer.O * EnvServer.Encoder.XO) * 4
+                              + EnvServer.O * EncounterPools.PL * 4 + EnvServer.O * PoolCards * 12;
 
     /// <summary>Record size including optional --sell-targets (S=1: E+1 bytes) and --opt-ent (OE=1: O bytes) trailers.</summary>
     public int RecordBytesWithExtras => RecordBytes + (SellTargets ? EnvServer.E + 1 : 0) + (OptEnt ? EnvServer.O : 0);

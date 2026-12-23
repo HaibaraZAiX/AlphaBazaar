@@ -8,7 +8,7 @@ using Newtonsoft.Json.Linq;
 namespace BazaarSandbox.RunSim;
 
 /// <summary>
-/// Real players' boards by day, decoded from reference ghost pool by
+/// Real players' boards by day, decoded from LookingIN's ghost pool by
 /// tools/run_sim/decode_ghost_pool.py. They are the PvP opponents (the game, too,
 /// draws a ghost from players on the same day) and, for the simulated hero, the
 /// prior the bot imitates.
@@ -18,7 +18,7 @@ public sealed class GhostPool
     public sealed record Card(Guid Id, string Tier, string Enchantment, int Position, int Zone, string Type)
     {
         /// <summary>What the card gained in its run (+Damage, value, quest progress, counters...), by
-        /// attribute name: a captured board's Held.Gains ("gains" in the JSONL), or for reference boards,
+        /// attribute name: a captured board's Held.Gains ("gains" in the JSONL), or for LookingIN's boards,
         /// which record none, drawn from GhostGains at load. Null: none.</summary>
         public IReadOnlyDictionary<string, int>? Gains { get; init; }
 
@@ -33,7 +33,7 @@ public sealed class GhostPool
 
     /// <summary>
     /// The table ghost cards draw their run gains from (Program.GhostGainsData), or null to leave
-    /// them bare. reference boards are real players' boards without the cards' attributes, so every
+    /// them bare. LookingIN's boards are real players' boards without the cards' attributes, so every
     /// opponent fought as if nothing on it had grown; live, the server's ghosts carry what their runs
     /// gave them (393 of 537 recorded PvP opponents fitted a gain at fight start).
     /// </summary>
@@ -58,10 +58,21 @@ public sealed class GhostPool
                                                                 && c.Position is >= 0 and <= 9);
     }
 
-    /// <summary>Whether a board is on the training (Trains) or held-out (Evals) side of --eval-from. Without one
-    /// (the default) nothing is held out and every board is on both sides: the Season 20 pool is all
-    /// newer than any old patch date.</summary>
-    public static bool Trains(Board b, string? evalFrom) => evalFrom is null || string.CompareOrdinal(b.Date, evalFrom) < 0;
+    /// <summary>Validates strict YYYY-MM-DD ISO calendar date string; throws ArgumentException on mismatch.</summary>
+    public static void ValidateIsoDate(string value, string flagName)
+    {
+        if (value.Length != 10
+            || !DateOnly.TryParseExact(value, "yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture,
+                                       System.Globalization.DateTimeStyles.None, out _))
+            throw new ArgumentException($"{flagName} must be a valid YYYY-MM-DD date, got '{value}'");
+    }
+
+    /// <summary>Whether a board is on the training (Trains) or held-out (Evals) side of --eval-from / --train-before.
+    /// Trains keeps strictly Date &lt; evalFrom (when set) AND Date &lt; trainBefore (when set).
+    /// Evals keeps Date &gt;= evalFrom (when set).</summary>
+    public static bool Trains(Board b, string? evalFrom, string? trainBefore = null)
+        => (evalFrom is null || string.CompareOrdinal(b.Date, evalFrom) < 0)
+        && (trainBefore is null || string.CompareOrdinal(b.Date, trainBefore) < 0);
 
     public static bool Evals(Board b, string? evalFrom) => evalFrom is null || string.CompareOrdinal(b.Date, evalFrom) >= 0;
 

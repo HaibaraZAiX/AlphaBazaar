@@ -15,9 +15,9 @@ namespace BazaarSandbox.RunSim;
 /// seed 0's causal ledger (who changed what on whom, and by how much).
 ///
 /// --dummy replaces each opponent with an inert dummy that cannot die and runs the player's board
-/// alone for that many milliseconds, sandstorm off: the shape of reference averaged timeline
-/// without an opponent, which tools/reference_driver/diff.py compares card by card. Its records
-/// stay with the socket through transforms, as reference keeps them (see Occupants).
+/// alone for that many milliseconds, sandstorm off: the shape of LookingIN's averaged timeline
+/// without an opponent, which tools/lookingin_driver/diff.py compares card by card. Its records
+/// stay with the socket through transforms, as LookingIN keeps them (see Occupants).
 ///
 /// Each input line holds both boards as the server had them when the fight began: card
 /// template, tier, enchantment, socket, and the live attributes. The engine builds cards from
@@ -387,7 +387,7 @@ public static partial class RealFight
     /// ("spawn:player:Virus"): the server gives each a fresh id the sandbox cannot know, so
     /// fight_check sums the server's side by the same key.
     ///
-    /// reference averaged timeline does not split them: it reports what a transformed card
+    /// LookingIN's averaged timeline does not split them: it reports what a transformed card
     /// did under the instance it replaced (a Recycling Bin turns each small Potion into another
     /// on use, and every Potion socket shows 9 uses there, not 1). So --dummy, which is only
     /// for diff.py, keeps every record with its socket.

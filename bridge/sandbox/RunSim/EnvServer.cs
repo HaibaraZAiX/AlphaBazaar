@@ -72,8 +72,13 @@ public static class EnvServer
         var split = Arg("--split") ?? "train";
         var replay = args.Contains("--replay");
         // --crn: common random numbers (RunSimulator.Crn), the same logic as play --crn; header crn=true.
-        var crn = args.Contains("--crn");
+        // --full-crn: opt-in full CRN (RunSimulator.FullCrn), implies --crn; header also emits full_crn=true.
+        var fullCrn = args.Contains("--full-crn");
+        var crn = args.Contains("--crn") || fullCrn;
         var evalFrom = Arg("--eval-from");
+        var trainBefore = Arg("--train-before");
+        if (evalFrom is not null) GhostPool.ValidateIsoDate(evalFrom, "--eval-from");
+        if (trainBefore is not null) GhostPool.ValidateIsoDate(trainBefore, "--train-before");
         // G1: the policy lays out the board before each fight ("place" decisions, RunSim/PolicyPlacement.cs).
         var placement = args.Contains("--placement");
         var orderOnly = Arg("--placement") == "order";
@@ -85,6 +90,9 @@ public static class EnvServer
         // B5 --pools: per option, a summary of the cards the encounter (or, for a shop's reroll, the
         // merchant) could deal (EncounterPools), appended to the record as opt_pool[O*PL].
         var pools = args.Contains("--pools");
+        var poolCards = int.TryParse(Arg("--pool-cards"), out var pkArg) && pkArg > 0 ? pkArg : Encoder.DefaultPoolCards;
+        var poolSamples = int.TryParse(Arg("--pool-samples"), out var psArg) && psArg > 0 ? psArg : EncounterPools.DefaultSamples;
+        var poolDedupCard = args.Contains("--pool-dedup-card");
         // F3 --targets: the policy picks which board item a pedestal's or an event's upgrade or
         // enchantment goes to ("target" decisions, RunSimulator.PolicyTargets).
         var targets = args.Contains("--targets");
@@ -116,6 +124,10 @@ public static class EnvServer
         var withholdLate = ArgD("--withhold-late", 0);
         var lateDays = (Arg("--withhold-late-days") ?? "5-8").Split('-').Select(int.Parse).ToArray();
         var withholdKs = (Arg("--withhold-k") ?? "0").Split('-').Select(int.Parse).ToArray();
+        var withholdRandom = ArgD("--withhold-random", 0);
+        var withholdRandomExclNames = (Arg("--withhold-random-exclude") ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        // --withhold-blind-pool: keep IsWithheld() active on all gameplay draws while leaving Obs.ActiveWithheld=null so EncounterPools is unfiltered.
+        var withholdBlindPool = args.Contains("--withhold-blind-pool");
         // --midgame-bad-share S (with --midgame-own): that share of own starts comes from "bad" day-start states
         // (losses >= max(2, (day + 1) / 3)) of days --midgame-bad-days LO-HI (default 3-8), kept per day like the
         // others and picked by a uniform day, and only from runs that started on day 1 and withhold nothing (the
@@ -187,7 +199,56 @@ public static class EnvServer
         if (Arg("--sell-cf") is { } badCf && !sellCf)
             throw new ArgumentException($"--sell-cf expects obs|strength|both, got {badCf}");
         var sellCfSamples = int.TryParse(Arg("--sell-cf-samples"), out var scs) && scs > 0 ? scs : 4;
-        var optEnt = args.Contains("--opt-ent") || sellCf;
+        var monsterAst = args.Contains("--monster-ast");
+        var sellOptEnt = args.Contains("--sell-opt-ent");
+        var windowBuys = args.Contains("--window-buys");
+        var postBuyPlace = args.Contains("--post-buy-place");
+        var emitEntUid = args.Contains("--emit-ent-uid");
+        var noSameVisitResell = args.Contains("--no-same-visit-resell");
+        var rlCleanTargets = args.Contains("--rl-clean-targets");
+        var universalCustomObs = args.Contains("--universal-custom-obs");
+        var sparringPostTrigger = args.Contains("--sparring-post-trigger");
+        double commitStartShare = 0.0;
+        if (Arg("--commit-start-share") is { } csRaw)
+        {
+            if (!double.TryParse(csRaw, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out commitStartShare))
+                throw new ArgumentException($"--commit-start-share must be a float in [0.0, 0.9], got {csRaw}");
+        }
+        if (!double.IsFinite(commitStartShare) || commitStartShare < 0.0 || commitStartShare > 0.9)
+            throw new ArgumentException($"--commit-start-share must be finite and in [0.0, 0.9], got {commitStartShare}");
+        // [ORIGIN: HEURISTIC_PRIOR — default 2-day hold window for Commit-Start lock]
+        var commitHoldDays = 2;
+        if (Arg("--commit-hold-days") is { } chRaw)
+        {
+            if (!int.TryParse(chRaw, out commitHoldDays))
+                throw new ArgumentException($"--commit-hold-days must be an integer in [1, 5], got {chRaw}");
+        }
+        if (commitHoldDays < 1 || commitHoldDays > 5)
+            throw new ArgumentException($"--commit-hold-days must be in [1, 5], got {commitHoldDays}");
+        // [ORIGIN: HEURISTIC_PRIOR — default Days 3-7 midgame pivot window before late lock-in]
+        var commitDayMin = 3;
+        var commitDayMax = 7;
+        if (Arg("--commit-days") is { } cdRaw)
+        {
+            var parts = cdRaw.Split('-', StringSplitOptions.TrimEntries);
+            if (parts.Length != 2 || !int.TryParse(parts[0], out commitDayMin) || !int.TryParse(parts[1], out commitDayMax)
+                || commitDayMin < 1 || commitDayMax < commitDayMin || commitDayMax > 15)
+                throw new ArgumentException($"--commit-days must be LO-HI with 1 <= LO <= HI <= 15, got {cdRaw}");
+        }
+        var commitRequireLoss = args.Contains("--commit-require-loss");
+        if (commitStartShare > 0.0)
+        {
+            if (split != "train")
+                throw new ArgumentException("--commit-start-share is for --split train only");
+            if (!fullCrn)
+                throw new ArgumentException("--commit-start-share requires --full-crn");
+            if (!emitEntUid)
+                throw new ArgumentException("--commit-start-share requires --emit-ent-uid");
+        }
+        if (monsterAst && !pools)
+            throw new ArgumentException("--monster-ast requires --pools");
+        var hasSellFields = sellTargets || windowBuys;
+        var optEnt = args.Contains("--opt-ent") || sellCf || sellOptEnt || windowBuys;
         if (sellCf && !sellTargets)
             throw new ArgumentException("--sell-cf requires --sell-targets");
         var pvpLogPath = Arg("--pvp-log");
@@ -195,9 +256,15 @@ public static class EnvServer
         var protocol = Console.OpenStandardOutput();
         Console.SetOut(Console.Error);  // nothing but records on stdout from here
 
-        var (data, opponents, prior, config, vocab) = World(dbPath, Arg("--ghosts"), hero, split, evalFrom, Arg("--encounter-tiers"));
+        var (data, opponents, prior, config, vocab) = World(dbPath, Arg("--ghosts"), hero, split, evalFrom, Arg("--encounter-tiers"), trainBefore);
         var withheldIds = withholdNames.Select(n => Guid.TryParse(n, out var g) ? g
                 : data.Cards.Values.FirstOrDefault(c => c.Name == n)?.Id ?? throw new ArgumentException($"--withhold: no card {n}")).ToList();
+        var withholdRandomExcl = withholdRandomExclNames.Select(n => Guid.TryParse(n, out var g) ? g
+                : data.Cards.Values.FirstOrDefault(c => c.Name == n)?.Id ?? throw new ArgumentException($"--withhold-random-exclude: no card {n}")).ToHashSet();
+        var heroNonLootItems = data.Cards.Values
+                .Where(c => c.Type == "Item" && c.Eligibility == "Always" && (c.Heroes.Contains(hero) || c.Heroes.Contains("Common"))
+                            && !c.Tags.Contains("Loot") && !withholdRandomExcl.Contains(c.Id))
+                .OrderBy(c => c.Id).Select(c => c.Id).ToArray();
         RunSimulator.MainLine = withheldIds.ToHashSet();
         // Mantis Shrimp (the per-situation counters' "shrimp held at the day-8 start"); Guid.Empty if not in the DB.
         RunSimulator.Shrimp = data.Cards.Values.FirstOrDefault(c => c.Name == "Mantis Shrimp")?.Id ?? Guid.Empty;
@@ -209,14 +276,20 @@ public static class EnvServer
         // says ("line<TAB>copies", 0 drops it), e.g. the train pool tilted towards strong boards
         // (tools/rl/weight_ghosts.py). PvP and sparring use it; the prior stays as it was.
         if (Arg("--opponent-copies") is { } copiesPath && split == "train")
-            opponents = Weighted(Arg("--ghosts")!, copiesPath, evalFrom);
+            opponents = Weighted(Arg("--ghosts")!, copiesPath, evalFrom, trainBefore);
+        if ((evalFrom is not null || trainBefore is not null) && opponents.Boards.Count == 0)
+            throw new InvalidOperationException(
+                $"No opponent boards remain for split={split}, eval_from={evalFrom ?? "null"}, train_before={trainBefore ?? "null"}");
 
         GhostPool? sparring = null;
         if (phi)
         {
             if (Arg("--sparring-copies") is not { } sparringPath)
                 throw new ArgumentException("--phi-feature needs --sparring-copies (train boards): never spar against held-out boards");
-            sparring = Weighted(Arg("--ghosts")!, sparringPath, evalFrom);
+            sparring = Weighted(Arg("--ghosts")!, sparringPath, evalFrom, trainBefore);
+            if ((evalFrom is not null || trainBefore is not null) && sparring.Boards.Count == 0)
+                throw new InvalidOperationException(
+                    $"No sparring boards remain for eval_from={evalFrom ?? "null"}, train_before={trainBefore ?? "null"}");
         }
 
         // Placement by another hand (RunSim/PlacementProvider.cs): --placement-provider calculator, model
@@ -226,9 +299,10 @@ public static class EnvServer
         // and the fight-by-fight comparison --placement-audit PREFIX (--audit-vs, --audit-seeds), always
         // measured against train boards, one file per env-server (PREFIX.<seed>.jsonl). Off by default.
         var providerName = Arg("--placement-provider");
+        var loadPickPool = Arg("--pick-objective") == "versus" || (fullCrn && Arg("--ghosts") is not null);
         using var model = providerName is "model" or "model-pick" || Arg("--placement-audit") is not null
             ? ModelPlacement.FromArgs(Arg("--placement-model")!, providerName == "model-pick", Arg, repo,
-                                      Arg("--pick-objective") == "versus" ? GhostPool.Load(Arg("--ghosts")!).Where(b => GhostPool.Trains(b, evalFrom)) : null)
+                                      loadPickPool ? GhostPool.Load(Arg("--ghosts")!).Where(b => GhostPool.Trains(b, evalFrom, trainBefore)) : null)
             : null;
         IPlacementProvider? provider = providerName switch
         {
@@ -238,15 +312,15 @@ public static class EnvServer
         };
         using var auditFile = Arg("--placement-audit") is { } auditPath ? new StreamWriter($"{auditPath}.{baseSeed}.jsonl") { AutoFlush = true } : null;
         var audit = auditFile is null ? null
-            : new PlacementAudit(repo, GhostPool.Load(Arg("--ghosts")!).Where(b => GhostPool.Trains(b, evalFrom)), model!,
+            : new PlacementAudit(repo, GhostPool.Load(Arg("--ghosts")!).Where(b => GhostPool.Trains(b, evalFrom, trainBefore)), model!,
                                  int.TryParse(Arg("--audit-vs"), out var vs) ? vs : 16, int.TryParse(Arg("--audit-seeds"), out var k) ? k : 1, auditFile);
 
         if (sparringReward && (split != "train" || !phi))
             throw new ArgumentException("--sparring-reward is for training runs with --phi-feature's train-board sparring");
         if (midgameOwn > 0 && split != "train")
             throw new ArgumentException("--midgame-own is for training runs: train split only");
-        if (replay && (midgameOwn > 0 || split != "train"))
-            throw new ArgumentException("--replay requires train split and no --midgame-own");
+        if (replay && split != "train")
+            throw new ArgumentException("--replay requires train split");
         using var realPhi = Arg("--real-phi-socket") is { } socketPath
             ? new RealPhiClient(socketPath, hero, data, vocab) : null;
         var own = midgameOwn > 0 ? new OwnStarts(baseSeed, badShare > 0 ? badDays : null, pivotShare > 0 ? pivotDays : null, pivotBehind) : null;
@@ -265,14 +339,45 @@ public static class EnvServer
         if (fixedStarts is { Count: 0 }) throw new InvalidDataException($"--fixed-starts {fixedPath}: no {hero} states");
         using var dump = dumpPath is null ? null : new StreamWriter(dumpPath, append: true) { AutoFlush = true };
         var dumpLock = new object();
+        var commitBank = commitStartShare > 0.0 ? new CommitShopBank(baseSeed) : null;
+        RunSimulator MakeBaseSim(int simSeed) => new(data, repo, opponents, prior, config, simSeed)
+        {
+            TrackPotential = shaping > 0 || phi, SparringPool = sparring,
+            PolicyPlacement = placement, PlacementOrderOnly = orderOnly, PolicyTargets = targets,
+            PlacementProvider = provider, FightProbe = audit?.Probe(simSeed), Crn = crn, FullCrn = fullCrn,
+            CaptureSnapshots = (replay || commitStartShare > 0.0) && fullCrn,
+            PolicySellTargets = sellTargets, SellOptEnt = sellOptEnt, WindowBuys = windowBuys,
+            WithholdBlindPool = withholdBlindPool, PostBuyPlace = postBuyPlace, RestoreStash = keepStash,
+            NoSameVisitResell = noSameVisitResell,
+            RlCleanTargets = rlCleanTargets,
+            SparringPostTrigger = sparringPostTrigger,
+            CommitDayMin = commitDayMin,
+            CommitDayMax = commitDayMax,
+            CommitRequireLoss = commitRequireLoss,
+        };
+        Func<int, int, RunSimulator?>? makeCommit = commitBank is null || fixedStarts is not null ? null : (episodeSeed, attempt) =>
+        {
+            var draw = new Random(Seeds.Of(episodeSeed, Seeds.Stream.CommitStart, attempt == 0 ? 0 : 100 + attempt));
+            if (attempt == 0 && draw.NextDouble() >= commitStartShare) return null;
+            if (!commitBank.TrySample(draw, out var entry) || entry is null)
+            {
+                if (attempt == 0) commitBank.NoteSkip();
+                return null;
+            }
+            var snap = RunSimulator.DeserializeDaySnapshot(entry.SnapBytes);
+            var run = MakeBaseSim(snap.RunSeed);
+            run.StartFromSnapshot = snap;
+            run.OnCommitFieldReject = commitBank.NoteFieldReject;
+            run.OnCommitT1Fielded = commitBank.NoteT1Fielded;
+            run.ArmCommitBootstrap(entry.PrefixSteps, entry.OfferIdx, entry.CardId, entry.Tier, commitHoldDays, episodeSeed);
+            if (pvpLog is not null)
+                run.OnPvpResult = p => { lock (pvpLogLock) pvpLog.WriteLine(JsonConvert.SerializeObject(new { seed = episodeSeed, day = p.Day, key = p.Key, hero = p.Hero, won = p.Won })); };
+            return run;
+        };
         var slots = Enumerable.Range(0, envs)
             .Select(i => new Slot(seed =>
             {
-                var run = new RunSimulator(data, repo, opponents, prior, config, seed)
-                          { TrackPotential = shaping > 0 || phi, SparringPool = sparring,
-                            PolicyPlacement = placement, PlacementOrderOnly = orderOnly, PolicyTargets = targets,
-                            PlacementProvider = provider, FightProbe = audit?.Probe(seed), Crn = crn,
-                            PolicySellTargets = sellTargets, RestoreStash = keepStash };
+                var run = MakeBaseSim(seed);
                 if (fixedStarts is not null)
                 {
                     var f = fixedStarts[(int)(((long)seed % fixedStarts.Count + fixedStarts.Count) % fixedStarts.Count)];
@@ -290,6 +395,16 @@ public static class EnvServer
                         run.Withheld = (withholdK > 0 && withholdK < withheldIds.Count
                             ? withheldIds.OrderBy(_ => w.Next()).Take(withholdK) : withheldIds).ToHashSet();
                         if (u >= withholdWhole) run.WithheldUntilDay = w.Next(lateDays[0], lateDays[^1] + 1);
+                    }
+                }
+                if (withholdRandom > 0 && heroNonLootItems.Length > 0)
+                {
+                    var wr = new Random(Seeds.Of(seed, Seeds.Stream.Withhold) ^ 0x51a3c7);
+                    var picked = heroNonLootItems.Where(_ => wr.NextDouble() < withholdRandom).ToHashSet();
+                    if (picked.Count > 0)
+                    {
+                        if (run.Withheld is null) run.Withheld = picked;
+                        else run.Withheld.UnionWith(picked);
                     }
                 }
                 var fromHuman = false;
@@ -368,22 +483,46 @@ public static class EnvServer
                         lock (dumpLock) dump.WriteLine(row.ToString(Formatting.None));
                     };
                 }
+                if (commitBank is not null && run.Withheld is null && run.StartType is 0 or 6 or 8 or 9)
+                {
+                    run.CommitOfferPicker = commitBank.PickOfferIndex;
+                    run.OnCommitFieldReject = commitBank.NoteFieldReject;
+                    run.OnQualifyingCommitShop = (snapBytes, prefixSteps, day, offerIdx, cardId, tier, price)
+                        => commitBank.Add(new CommitShopBank.Entry(snapBytes, prefixSteps, day, offerIdx, cardId, tier, price));
+                }
                 if (pvpLog is not null)
                     run.OnPvpResult = p => { lock (pvpLogLock) pvpLog.WriteLine(JsonConvert.SerializeObject(new { seed, day = p.Day, key = p.Key, hero = p.Hero, won = p.Won })); };
                 return run;
-            }, baseSeed + i, envs, realPhi))
+            }, baseSeed + i, envs, realPhi, makeCommit,
+               commitBank is null ? null : commitBank.NoteStart,
+               commitBank is null ? null : commitBank.NoteAbort))
             .ToList();
+        var startTypesAll = commitStartShare > 0.0 ? StartTypes.Append("commit").ToArray() : StartTypes;
         var luckTable = luck ? new PvpLuck(data, config.PvpLossPerDay, winWeight, tenWinBonus) : null;
-        var encoder = new Encoder(vocab, hero, data) { Positions = true, Phi = phi, Extras = true, Fates = true };
-        if (pools) encoder.Pools = new EncounterPools(data, hero, encoder.Features);
+        var encoder = new Encoder(vocab, hero, data)
+        {
+            Positions = true, Phi = phi, Extras = true, Fates = true, PoolCards = poolCards,
+            MonsterAst = monsterAst, SellOptEnt = sellOptEnt, WindowBuys = windowBuys,
+        };
+        if (pools)
+        {
+            Dictionary<Guid, MonsterSpec>? monstersById = null;
+            if (monsterAst)
+            {
+                monstersById = new Dictionary<Guid, MonsterSpec>(repo.Monsters.Count);
+                foreach (var m in repo.Monsters)
+                    if (m.Id != Guid.Empty) monstersById.TryAdd(m.Id, m);
+            }
+            encoder.Pools = new EncounterPools(data, hero, encoder.Features, samples: poolSamples, dedupCard: poolDedupCard, monstersById: monstersById);
+        }
         var PL = pools ? EncounterPools.PL : 0;
-        var PK = pools ? Encoder.PoolCards : 0;
+        var PK = pools ? encoder.PoolCards : 0;
         var header = JsonConvert.SerializeObject(new
         {
             G, E, F, O, P = 1, XE = Encoder.XE, XR = Encoder.RunState, XC = Encoder.CombatState, X = Encoder.XO, W = 1, PL, PK, vocab = vocab.Count + 1, envs,
             record_bytes = Record.Bytes + E * 4 + (E * Encoder.XE + O * Encoder.XO) * 4 + O * PL * 4 + O * PK * 12,
             hero, split, eval_from = evalFrom, opponents = opponents.Boards.Count, shaping, placement, phi, targets, fates = true,
-            sparring_reward = sparringReward, luck, decision_kinds = DecisionKinds, option_kinds = OptionKinds, heroes = Heroes,
+            sparring_reward = sparringReward, sparring_partners = RunSimulator.SparringPartners, luck, decision_kinds = DecisionKinds, option_kinds = OptionKinds, heroes = Heroes,
         });
         var output = new BinaryWriter(new BufferedStream(protocol, 1 << 16));
         // The legacy header and records are untouched unless --replay is present.
@@ -391,11 +530,13 @@ public static class EnvServer
         {
             var extended = JObject.Parse(header);
             extended["R"] = 1;
+            if (fullCrn)
+                extended["snapshot_opcodes"] = true;
             extended["record_bytes"] = (int)extended["record_bytes"]! + 13;
             header = extended.ToString(Formatting.None);
         }
-        // --sell-targets adds "S": 1 and E + 1 bytes after everything else (ent_sold, sell_row: WriteSlot).
-        if (sellTargets)
+        // --sell-targets (or --window-buys) adds "S": 1 and E + 1 bytes after everything else (ent_sold, sell_row: WriteSlot).
+        if (hasSellFields)
         {
             var extended = JObject.Parse(header);
             extended["S"] = 1;
@@ -406,7 +547,7 @@ public static class EnvServer
         {
             var extended = JObject.Parse(header);
             extended["ST"] = 1;
-            extended["start_types"] = JArray.FromObject(StartTypes);
+            extended["start_types"] = JArray.FromObject(startTypesAll);
             extended["record_bytes"] = (int)extended["record_bytes"]! + 1;
             header = extended.ToString(Formatting.None);
         }
@@ -432,11 +573,107 @@ public static class EnvServer
             extended["crn"] = true;
             header = extended.ToString(Formatting.None);
         }
+        if (fullCrn)
+        {
+            var extended = JObject.Parse(header);
+            extended["full_crn"] = true;
+            header = extended.ToString(Formatting.None);
+        }
         if (winWeight != 1.0 || tenWinBonus != 0.0)
         {
             var extended = JObject.Parse(header);
             extended["win_weight"] = winWeight;
             extended["ten_win_bonus"] = tenWinBonus;
+            header = extended.ToString(Formatting.None);
+        }
+        if (poolDedupCard)
+        {
+            var extended = JObject.Parse(header);
+            extended["pool_dedup_card"] = true;
+            header = extended.ToString(Formatting.None);
+        }
+        if (monsterAst)
+        {
+            var extended = JObject.Parse(header);
+            extended["monster_ast"] = true;
+            header = extended.ToString(Formatting.None);
+        }
+        if (sellOptEnt)
+        {
+            var extended = JObject.Parse(header);
+            extended["sell_opt_ent"] = true;
+            header = extended.ToString(Formatting.None);
+        }
+        if (windowBuys)
+        {
+            var extended = JObject.Parse(header);
+            extended["window_buys"] = true;
+            header = extended.ToString(Formatting.None);
+        }
+        if (withholdBlindPool)
+        {
+            var extended = JObject.Parse(header);
+            extended["withhold_blind_pool"] = true;
+            header = extended.ToString(Formatting.None);
+        }
+        if (postBuyPlace)
+        {
+            var extended = JObject.Parse(header);
+            extended["post_buy_place"] = true;
+            header = extended.ToString(Formatting.None);
+        }
+        if (provider is not null)
+        {
+            var extended = JObject.Parse(header);
+            extended["placement_provider_active"] = true;
+            header = extended.ToString(Formatting.None);
+        }
+        if (emitEntUid)
+        {
+            var extended = JObject.Parse(header);
+            extended["emit_ent_uid"] = true;
+            extended["emit_commit_meta"] = true;
+            extended["record_bytes"] = (int)extended["record_bytes"]! + E * 4 + 8;
+            header = extended.ToString(Formatting.None);
+        }
+        if (noSameVisitResell)
+        {
+            var extended = JObject.Parse(header);
+            extended["no_same_visit_resell"] = true;
+            header = extended.ToString(Formatting.None);
+        }
+        if (commitStartShare > 0.0)
+        {
+            var extended = JObject.Parse(header);
+            extended["commit_start_share"] = commitStartShare;
+            extended["commit_hold_days"] = commitHoldDays;
+            extended["commit_days"] = $"{commitDayMin}-{commitDayMax}";
+            extended["commit_require_loss"] = commitRequireLoss;
+            header = extended.ToString(Formatting.None);
+        }
+        if (rlCleanTargets)
+        {
+            var extended = JObject.Parse(header);
+            extended["rl_clean_targets"] = true;
+            header = extended.ToString(Formatting.None);
+        }
+        if (sparringPostTrigger)
+        {
+            var extended = JObject.Parse(header);
+            extended["sparring_post_trigger"] = true;
+            header = extended.ToString(Formatting.None);
+        }
+        if (universalCustomObs)
+        {
+            var extended = JObject.Parse(header);
+            extended["universal_custom_obs"] = true;
+            extended["record_bytes"] = (int)extended["record_bytes"]! + Encoder.UniversalCustomBytes;
+            header = extended.ToString(Formatting.None);
+        }
+        if (trainBefore is not null)
+        {
+            var extended = JObject.Parse(header);
+            extended["train_before"] = trainBefore;
             header = extended.ToString(Formatting.None);
         }
         output.Write(System.Text.Encoding.UTF8.GetBytes(header + "\n"));
@@ -455,21 +692,32 @@ public static class EnvServer
                 output.Write(lastReward ?? reward);
                 output.Write((byte)((lastDone ?? done) ? 1 : 0));
             }
-            if (sellTargets)
+            if (hasSellFields)
             {
-                // Header S=1: uint8 ent_sold[E] (1 on the entity being sold) and uint8 sell_row, 1 on a sell-target decision.
-                var sold = encoder.SoldEntity(slot.Observation!, slot.Pending);
-                for (var i = 0; i < E; i++) output.Write((byte)(i == sold ? 1 : 0));
-                output.Write((byte)(slot.Pending?.Sold is not null ? 1 : 0));
+                // Header S=1: uint8 ent_sold[E] and uint8 sell_row (0=normal, 1=sell-target, 2=window-buy staging).
+                var soldFlags = encoder.SoldEntities(slot.Observation!, slot.Pending, out var sellRow);
+                for (var i = 0; i < E; i++) output.Write(soldFlags[i]);
+                output.Write(sellRow);
             }
             // Header ST=1: the current run's start type, after the sell-target bytes.
             if (startTypes) output.Write((byte)(slot.Sim?.StartType ?? 0));
-            // Header OE=1: int8 opt_ent[O], entity index (0..E-1) for target options, -1 otherwise.
+            // Header OE=1: int8 opt_ent[O], entity index (0..E-1) for target options, bound "sell" options
+            // (--sell-opt-ent / --window-buys staging), and deficit window "buy" options (--window-buys); -1 otherwise.
             if (optEnt)
             {
                 var map = encoder.TargetEntities(slot.Observation!, slot.Pending);
                 for (var i = 0; i < O; i++) output.Write(map[i]);
             }
+            // Header emit_ent_uid=true (+ emit_commit_meta=true): int32 ent_uid[E], int32 commit_uid, int32 commit_root_action.
+            if (emitEntUid)
+            {
+                encoder.WriteEntityUids(output, slot.Observation!);
+                output.Write(slot.Sim?.CommitUid ?? 0);
+                output.Write(slot.Sim?.CommitRootAction ?? -1);
+            }
+            // Header universal_custom_obs=true: float32 ent_custom[E, 8] (1280 B) + float32 global_symlog[5] (20 B).
+            if (universalCustomObs)
+                encoder.WriteUniversalCustomObs(output, slot.Observation!);
             // Header CF=1: variable-length counterfactual sell-target payload emitted immediately after sell_row==1 records.
             if (sellCf && slot.Pending?.Sold is { } soldCard && slot.Sim is { } sim)
             {
@@ -494,7 +742,7 @@ public static class EnvServer
                             output.Write(0f);
                             output.Write((byte)0);
                         }
-                        if (sellTargets)
+                        if (hasSellFields)
                         {
                             for (var i = 0; i < E + 1; i++) output.Write((byte)0);
                         }
@@ -503,6 +751,14 @@ public static class EnvServer
                         {
                             for (var i = 0; i < O; i++) output.Write((sbyte)-1);
                         }
+                        if (emitEntUid)
+                        {
+                            encoder.WriteEntityUids(output, sample.Observation);
+                            output.Write(sim.CommitUid);
+                            output.Write(-1);
+                        }
+                        if (universalCustomObs)
+                            encoder.WriteUniversalCustomObs(output, sample.Observation);
                     }
                 }
             }
@@ -511,19 +767,19 @@ public static class EnvServer
         // Per start type (finished runs): count, summed return (the records' rewards, terminal step included), the
         // off-line switch proxies, refused acquisitions of withheld cards (a leak except in withheld and collapse
         // runs, where they are the intended effect) and restored stash cards.
-        var byType = StartTypes.ToDictionary(t => t, _ => new Dictionary<string, double>
+        var byType = startTypesAll.ToDictionary(t => t, _ => new Dictionary<string, double>
             { ["runs"] = 0, ["return_sum"] = 0, ["wins_sum"] = 0, ["ten"] = 0, ["offline_kept"] = 0, ["offline_stash_days"] = 0,
               ["refused_withheld"] = 0, ["stash_restored"] = 0, ["withheld_gained"] = 0, ["mainline_gained"] = 0 });
         // Per start type, per situation (owner, r3: never a merged score): PvP wins and losses per day ("d05_w"), and
         // final wins / 10-wins of the runs by Mantis Shrimp held (board or stash) at the day-8 start ("shrimp_*",
         // "noshrimp_*"; a run that started later is classed by its start day; "nod8_*": ended before day 8) and by that
         // day's win-loss record ("rec_<w>_<l>_*").
-        var situations = StartTypes.ToDictionary(t => t, _ => new SortedDictionary<string, double>(StringComparer.Ordinal));
+        var situations = startTypesAll.ToDictionary(t => t, _ => new SortedDictionary<string, double>(StringComparer.Ordinal));
         var runReturn = new double[envs];
         void Finish(Slot slot, int i)
         {
             if (slot.Sim is not { } sim) return;
-            var name = StartTypes[Math.Clamp(sim.StartType, 0, StartTypes.Length - 1)];
+            var name = startTypesAll[Math.Clamp(sim.StartType, 0, startTypesAll.Length - 1)];
             var sit = situations[name];
             void Add(string key, double v) => sit[key] = sit.GetValueOrDefault(key) + v;
             for (var d = 1; d < sim.DayWins.Length; d++)
@@ -541,6 +797,8 @@ public static class EnvServer
             t["wins_sum"] += sim.Wins; t["ten"] += sim.Wins >= 10 ? 1 : 0;
             t["offline_stash_days"] += sim.OfflineStashDays; t["refused_withheld"] += sim.LeaksRun; t["stash_restored"] += sim.StashRestoredRun;
             t["withheld_gained"] += sim.WithheldGained; t["mainline_gained"] += sim.MainLineGained;
+            if (commitBank is not null && sim.CommitUid > 0)
+                commitBank.NoteFinished(sim.Wins, sim.Wins >= data.VictoriesToWin, sim.CommitKeptPastHold);
             runReturn[i] = 0;
         }
         string SelfCheck() => JsonConvert.SerializeObject(new { selfcheck = true, base_seed = baseSeed, runs = finishedRuns,
@@ -550,7 +808,26 @@ public static class EnvServer
             sell_hit = RunSimulator.SellTargetHit, sell_miss = RunSimulator.SellTargetMiss,
             sell_none = RunSimulator.SellTargetNone, human_starts = HumanStarted, pivot_starts = own?.PivotStarted ?? 0,
             collapse_starts = CollapseStarts, collapse_open_items = CollapseOpenItems,
-            stash_seeded = StashSeeded, stash_seed_items = StashSeedItems, by_type = byType,
+            stash_seeded = StashSeeded, stash_seed_items = StashSeedItems,
+            window_buy_acquired = RunSimulator.WindowBuyAcquired, window_buy_cancelled = RunSimulator.WindowBuyCancelled,
+            window_buy_dynamic_aborts = RunSimulator.WindowBuyDynamicAborts,
+            window_buy_skipped_missing_staged = RunSimulator.WindowBuySkippedMissingStaged,
+            provider_fallbacks = RunSimulator.ProviderFallbacks,
+            pin_beam_hit = RunSimulator.PinBeamHit,
+            pin_forced_swap = RunSimulator.PinForcedSwap,
+            pin_unsatisfied = RunSimulator.PinUnsatisfied,
+            commit_bank_size = commitBank?.Count ?? 0,
+            commit_starts = commitBank?.Starts ?? 0,
+            commit_bank_skips = commitBank?.Skips ?? 0,
+            commit_kept_past_hold = commitBank?.KeptPastHold ?? 0,
+            commit_wins_sum = commitBank?.WinsSum ?? 0,
+            commit_10w = commitBank?.TenWins ?? 0,
+            commit_bootstrap_aborts = commitBank?.Aborts ?? 0,
+            commit_field_rejects = commitBank?.FieldRejects ?? 0,
+            commit_t1_fielded = commitBank?.T1Fielded ?? 0,
+            pvp_won_minus_sparring_sum = RunSimulator.GetPvpSparringStats().Sum,
+            pvp_fight_count = RunSimulator.GetPvpSparringStats().Count,
+            by_type = byType,
             situations = situations.Where(p => p.Value.Count > 0).ToDictionary(p => p.Key, p => p.Value) });
         void WriteSelfCheck()
         {
@@ -583,6 +860,8 @@ public static class EnvServer
                     var opcode = input.ReadInt32();
                     if (opcode == 1)
                     {
+                        if (midgameOwn > 0 || human is not null || stashPool is not null || fixedStarts is not null || commitStartShare > 0.0)
+                            throw new InvalidOperationException("opcode 1 seed replay is incompatible with midgame/human/stash/fixed/commit starts; use opcode 3 (SnapshotFork)");
                         var index = input.ReadInt32();
                         var seed = input.ReadInt32();
                         var length = input.ReadInt32();
@@ -593,18 +872,23 @@ public static class EnvServer
                         slot.ResetTo(seed);
                         float lastReward = 0;
                         var lastDone = false;
-                        foreach (var action in prefix)
+                        slot.SetInPrefixReplay(true);
+                        try
                         {
-                            if (lastDone || action < 0 || action >= Math.Min(O, slot.Pending?.Options.Count ?? 0))
-                                throw new ArgumentException("Replay prefix ends or contains an illegal action");
-                            var before = slot.Observation!;
-                            var potential = slot.ShapingPotential;
-                            var wins = before.Wins;
-                            var losses = before.Losses;
-                            slot.Step(FromRecordIndex(slot.Pending!.Options.Count, action));
-                            lastDone = slot.Finished;
-                            lastReward = StepReward(slot, before, wins, losses, lastDone, potential);
+                            foreach (var action in prefix)
+                            {
+                                if (lastDone || action < 0 || action >= Math.Min(O, slot.Pending?.Options.Count ?? 0))
+                                    throw new ArgumentException("Replay prefix ends or contains an illegal action");
+                                var before = slot.Observation!;
+                                var potential = slot.ShapingPotential;
+                                var wins = before.Wins;
+                                var losses = before.Losses;
+                                slot.Step(FromRecordIndex(slot.Pending!.Options.Count, action));
+                                lastDone = slot.Finished;
+                                lastReward = StepReward(slot, before, wins, losses, lastDone, potential);
+                            }
                         }
+                        finally { slot.SetInPrefixReplay(false); }
                         if (lastDone) slot.Step(0);
                         WriteSlot(slot, 0, false, lastReward: lastReward, lastDone: lastDone);
                         output.Flush();
@@ -612,6 +896,8 @@ public static class EnvServer
                     }
                     if (opcode == 2)
                     {
+                        if (midgameOwn > 0 || human is not null || stashPool is not null || fixedStarts is not null || commitStartShare > 0.0)
+                            throw new InvalidOperationException("opcode 2 seed replay is incompatible with midgame/human/stash/fixed/commit starts; use opcode 3 (SnapshotFork)");
                         // Non-clairvoyant future-worldline fork: replay prefix under baseSeed so root
                         // decision & options are fixed, reseed all future RNG to futureSeed, then take candAction.
                         var index = input.ReadInt32();
@@ -626,18 +912,23 @@ public static class EnvServer
                         slot.ResetTo(baseSeedFork);
                         float lastReward = 0;
                         var lastDone = false;
-                        foreach (var action in prefix)
+                        slot.SetInPrefixReplay(true);
+                        try
                         {
-                            if (lastDone || action < 0 || action >= Math.Min(O, slot.Pending?.Options.Count ?? 0))
-                                throw new ArgumentException("Fork-replay prefix ends or contains an illegal action");
-                            var before = slot.Observation!;
-                            var potential = slot.ShapingPotential;
-                            var wins = before.Wins;
-                            var losses = before.Losses;
-                            slot.Step(FromRecordIndex(slot.Pending!.Options.Count, action));
-                            lastDone = slot.Finished;
-                            lastReward = StepReward(slot, before, wins, losses, lastDone, potential);
+                            foreach (var action in prefix)
+                            {
+                                if (lastDone || action < 0 || action >= Math.Min(O, slot.Pending?.Options.Count ?? 0))
+                                    throw new ArgumentException("Fork-replay prefix ends or contains an illegal action");
+                                var before = slot.Observation!;
+                                var potential = slot.ShapingPotential;
+                                var wins = before.Wins;
+                                var losses = before.Losses;
+                                slot.Step(FromRecordIndex(slot.Pending!.Options.Count, action));
+                                lastDone = slot.Finished;
+                                lastReward = StepReward(slot, before, wins, losses, lastDone, potential);
+                            }
                         }
+                        finally { slot.SetInPrefixReplay(false); }
                         if (lastDone || candAction < 0 || candAction >= Math.Min(O, slot.Pending?.Options.Count ?? 0))
                             throw new ArgumentException("Fork-replay candidate action illegal or run already finished");
                         slot.ReseedFuture(futureSeed);
@@ -656,6 +947,219 @@ public static class EnvServer
                         output.Flush();
                         continue;
                     }
+                    if (opcode == 3)
+                    {
+                        if (!fullCrn)
+                            throw new InvalidOperationException("Snapshot opcodes 3/4 require --full-crn");
+                        // SnapshotFork: restore from empty-stack RunDaySnapshot, replay intra-day prefix under
+                        // snap.RunSeed with base sparring count, reseed future RNG to futureSeed, apply post-prefix
+                        // sparringOverride (if > 0), then take candAction.
+                        var index = input.ReadInt32();
+                        var jsonByteLen = input.ReadInt32();
+                        if (index < 0 || index >= envs || jsonByteLen <= 0 || jsonByteLen > 4_000_000)
+                            throw new ArgumentException("Invalid snapshot-fork request");
+                        var jsonBytes = input.ReadBytes(jsonByteLen);
+                        if (jsonBytes.Length != jsonByteLen)
+                            throw new EndOfStreamException("Truncated snapshot-fork JSON payload");
+                        var futureSeed = input.ReadInt32();
+                        var prefixLen = input.ReadInt32();
+                        if (prefixLen < 0 || prefixLen > 100000)
+                            throw new ArgumentException("Invalid snapshot-fork prefix length");
+                        var prefix = new int[prefixLen];
+                        for (var pi = 0; pi < prefixLen; pi++) prefix[pi] = input.ReadInt32();
+                        var candAction = input.ReadInt32();
+                        var sparringOverride = input.ReadInt32();
+                        var snap = RunSimulator.DeserializeDaySnapshot(jsonBytes);
+                        var slot = slots[index];
+                        slot.ResetToSnapshot(snap, 0);
+                        float lastReward = 0;
+                        var lastDone = false;
+                        slot.SetInPrefixReplay(true);
+                        try
+                        {
+                            foreach (var action in prefix)
+                            {
+                                if (lastDone || action < 0 || action >= Math.Min(O, slot.Pending?.Options.Count ?? 0))
+                                    throw new ArgumentException("Snapshot-fork prefix ends or contains an illegal action");
+                                var before = slot.Observation!;
+                                var potential = slot.ShapingPotential;
+                                var wins = before.Wins;
+                                var losses = before.Losses;
+                                slot.Step(FromRecordIndex(slot.Pending!.Options.Count, action));
+                                lastDone = slot.Finished;
+                                lastReward = StepReward(slot, before, wins, losses, lastDone, potential);
+                            }
+                        }
+                        finally { slot.SetInPrefixReplay(false); }
+                        if (candAction == -1)
+                        {
+                            // candAction == -1: observe state immediately after prefix replay under snap's untouched RNG (no ReseedFuture, no extra step).
+                            if (lastDone)
+                                throw new ArgumentException("Snapshot-fork prefix ended run before candAction=-1 observation");
+                        }
+                        else
+                        {
+                            if (lastDone || candAction < 0 || candAction >= Math.Min(O, slot.Pending?.Options.Count ?? 0))
+                                throw new ArgumentException("Snapshot-fork candidate action illegal or run already finished");
+                            slot.ReseedFuture(futureSeed);
+                            if (sparringOverride > 0)
+                                slot.SetSparringOverride(sparringOverride, rescorePotential: shaping > 0);
+                            {
+                                var before = slot.Observation!;
+                                var potential = slot.ShapingPotential;
+                                var wins = before.Wins;
+                                var losses = before.Losses;
+                                slot.Step(FromRecordIndex(slot.Pending!.Options.Count, candAction));
+                                lastDone = slot.Finished;
+                                lastReward = StepReward(slot, before, wins, losses, lastDone, potential);
+                            }
+                        }
+                        var totals = lastDone ? slot.Totals : default;
+                        if (lastDone) slot.Step(0);
+                        WriteSlot(slot, 0, false, totals, lastReward: lastReward, lastDone: lastDone);
+                        output.Flush();
+                        continue;
+                    }
+                    if (opcode == 4)
+                    {
+                        if (!fullCrn)
+                            throw new InvalidOperationException("Snapshot opcodes 3/4 require --full-crn");
+                        // DumpCurrentDaySnapshot: return slot's current day-start RunDaySnapshot JSON + intra-day actions.
+                        var index = input.ReadInt32();
+                        if (index < 0 || index >= envs)
+                            throw new ArgumentException("Invalid snapshot-dump slot index");
+                        if (slots[index].Finished)
+                            throw new InvalidOperationException($"Cannot dump snapshot from finished slot {index}");
+                        var sim = slots[index].Sim ?? throw new InvalidOperationException("Slot has no active simulator");
+                        var jsonBytes = sim.GetCurrentDaySnapshotJsonBytes();
+                        var dayActions = sim.GetCurrentDayActions();
+                        output.Write(jsonBytes.Length);
+                        output.Write(jsonBytes);
+                        output.Write(dayActions.Length);
+                        for (var ai = 0; ai < dayActions.Length; ai++) output.Write(dayActions[ai]);
+                        output.Flush();
+                        continue;
+                    }
+                    if (opcode == 5)
+                    {
+                        if (!fullCrn)
+                            throw new InvalidOperationException("Probe opcode 5 requires --full-crn");
+                        // ConfigureSlot: configure PinCardOnBoard / inject_stash / reseed_future on active slot and return refreshed record.
+                        var index = input.ReadInt32();
+                        var jsonByteLen = input.ReadInt32();
+                        if (index < 0 || index >= envs || jsonByteLen <= 0 || jsonByteLen > 1_000_000)
+                            throw new ArgumentException("Invalid ConfigureSlot request");
+                        var jsonBytes = input.ReadBytes(jsonByteLen);
+                        if (jsonBytes.Length != jsonByteLen)
+                            throw new EndOfStreamException("Truncated ConfigureSlot JSON payload");
+                        var slot = slots[index];
+                        if (slot.Finished)
+                            throw new InvalidOperationException($"Cannot configure finished slot {index}");
+                        var sim = slot.Sim ?? throw new InvalidOperationException($"Slot {index} has no active simulator");
+                        var cfg = JObject.Parse(System.Text.Encoding.UTF8.GetString(jsonBytes));
+                        if (cfg.TryGetValue("pin_card_guid", out var pinTok))
+                        {
+                            if (pinTok.Type == JTokenType.Null || string.IsNullOrWhiteSpace((string?)pinTok))
+                            {
+                                sim.PinCardOnBoard = null;
+                                sim.PinUntilDay = 0;
+                            }
+                            else
+                            {
+                                var pinGuid = Guid.Parse((string)pinTok!);
+                                if (!data.Cards.ContainsKey(pinGuid))
+                                    throw new ArgumentException($"ConfigureSlot: unknown pin_card_guid {pinGuid}");
+                                var untilDay = cfg["pin_until_day"]?.Value<int>()
+                                    ?? throw new ArgumentException("ConfigureSlot: pin_card_guid requires integer pin_until_day");
+                                sim.PinCardOnBoard = pinGuid;
+                                sim.PinUntilDay = untilDay;
+                            }
+                        }
+                        var mutatedStash = false;
+                        if (cfg["inject_stash"] is JArray injArr && injArr.Count > 0)
+                        {
+                            var items = new List<(Guid CardId, string Tier)>(injArr.Count);
+                            foreach (var tok in injArr)
+                            {
+                                var gStr = (string?)tok["guid"] ?? throw new ArgumentException("ConfigureSlot inject_stash item missing guid");
+                                var tStr = (string?)tok["tier"] ?? throw new ArgumentException("ConfigureSlot inject_stash item missing tier");
+                                items.Add((Guid.Parse(gStr), tStr));
+                            }
+                            sim.InjectIntoStash(items);
+                            mutatedStash = true;
+                        }
+                        if (cfg.TryGetValue("post_buy_place", out var pbpTok) && pbpTok.Type != JTokenType.Null)
+                            sim.PostBuyPlace = pbpTok.Value<bool>();
+                        if (cfg.TryGetValue("use_versus_picker", out var vpTok) && vpTok.Type != JTokenType.Null)
+                        {
+                            var wantVersus = vpTok.Value<bool>();
+                            if (wantVersus && (sim.PlacementProvider is not ModelPlacement mpV || mpV.PickPool is not { Count: > 0 } || mpV.PickRepo is null))
+                                throw new InvalidOperationException("ConfigureSlot: use_versus_picker=true requires ModelPlacement with non-empty PickPool");
+                            sim.UseVersusPicker = wantVersus;
+                        }
+                        if (cfg.TryGetValue("reseed_future", out var rTok) && rTok.Type != JTokenType.Null)
+                            slot.ReseedFuture(rTok.Value<int>());
+                        if (mutatedStash && slot.Pending?.Refreshable == true)
+                            slot.Step(RunSimulator.Reask);
+                        else
+                            slot.RefreshObservation();
+                        WriteSlot(slot, 0, false);
+                        output.Flush();
+                        continue;
+                    }
+                    if (opcode == 6)
+                    {
+                        if (!fullCrn)
+                            throw new InvalidOperationException("Probe opcode 6 requires --full-crn");
+                        // GetSlotTelemetry: return JSON with per-slot and process-total placement pin & fallback counters.
+                        var index = input.ReadInt32();
+                        if (index < 0 || index >= envs)
+                            throw new ArgumentException("Invalid GetSlotTelemetry slot index");
+                        var sim = slots[index].Sim;
+                        var lf = slots[index].LastFinishedTelemetry;
+                        var teleJson = JsonConvert.SerializeObject(new
+                        {
+                            slot_pin_beam_hit = sim?.SlotPinBeamHit ?? 0,
+                            slot_pin_forced_swap = sim?.SlotPinForcedSwap ?? 0,
+                            slot_pin_unsatisfied = sim?.SlotPinUnsatisfied ?? 0,
+                            slot_provider_fallbacks = sim?.SlotProviderFallbacks ?? 0,
+                            slot_versus_pick_calls = sim?.SlotVersusPickCalls ?? 0,
+                            last_finished_pin_beam_hit = lf.PinBeamHit,
+                            last_finished_pin_forced_swap = lf.PinForcedSwap,
+                            last_finished_pin_unsatisfied = lf.PinUnsatisfied,
+                            last_finished_provider_fallbacks = lf.ProviderFallbacks,
+                            last_finished_versus_pick_calls = lf.VersusPickCalls,
+                            total_provider_fallbacks = RunSimulator.ProviderFallbacks,
+                            total_pin_beam_hit = RunSimulator.PinBeamHit,
+                            total_pin_forced_swap = RunSimulator.PinForcedSwap,
+                            total_pin_unsatisfied = RunSimulator.PinUnsatisfied,
+                            total_versus_pick_calls = RunSimulator.VersusPickCalls,
+                            slot_commit_uid = sim?.CommitUid ?? 0,
+                            slot_commit_until_day = sim?.CommitUntilDay ?? 0,
+                            slot_commit_active = sim?.CommitActive ?? false,
+                            slot_commit_root_action = sim?.CommitRootAction ?? -1,
+                            slot_commit_t1_fielded = sim?.CommitT1Fielded ?? false,
+                            slot_target_count = sim is null ? -1 : sim.TargetCount,
+                            slot_pvp_won_minus_sparring_sum = sim?.SlotPvpWonMinusSparringSum ?? 0.0,
+                            slot_pvp_fight_count = sim?.SlotPvpFightCount ?? 0,
+                            commit_bank_size = commitBank?.Count ?? 0,
+                            commit_starts = commitBank?.Starts ?? 0,
+                            commit_bank_skips = commitBank?.Skips ?? 0,
+                            commit_kept_past_hold = commitBank?.KeptPastHold ?? 0,
+                            commit_wins_sum = commitBank?.WinsSum ?? 0,
+                            commit_10w = commitBank?.TenWins ?? 0,
+                            commit_bootstrap_aborts = commitBank?.Aborts ?? 0,
+                            commit_field_rejects = commitBank?.FieldRejects ?? 0,
+                            commit_t1_fielded = commitBank?.T1Fielded ?? 0,
+                            pvp_won_minus_sparring_sum = RunSimulator.GetPvpSparringStats().Sum,
+                            pvp_fight_count = RunSimulator.GetPvpSparringStats().Count,
+                        });
+                        var teleBytes = System.Text.Encoding.UTF8.GetBytes(teleJson);
+                        output.Write(teleBytes.Length);
+                        output.Write(teleBytes);
+                        output.Flush();
+                        continue;
+                    }
                     if (opcode != 0) throw new ArgumentException("Unknown replay opcode");
                 }
                 actions = Enumerable.Range(0, envs).Select(_ => input.ReadInt32()).ToArray();
@@ -664,6 +1168,7 @@ public static class EnvServer
             {
                 if (withheldIds.Count > 0) Console.Error.WriteLine($"withhold: {RunSimulator.WithheldLeaks} refused acquisitions");
                 if (sellTargets) Console.Error.WriteLine($"sell-targets: hit {RunSimulator.SellTargetHit} miss {RunSimulator.SellTargetMiss} none {RunSimulator.SellTargetNone}");
+                if (windowBuys) Console.Error.WriteLine($"window-buys: acquired {RunSimulator.WindowBuyAcquired} cancelled {RunSimulator.WindowBuyCancelled} dynamic_aborts {RunSimulator.WindowBuyDynamicAborts} skipped_missing_staged {RunSimulator.WindowBuySkippedMissingStaged}");
                 pvpLog?.WriteLine(SelfCheck());
                 WriteSelfCheck();
                 return 0;
@@ -671,6 +1176,9 @@ public static class EnvServer
             for (var i = 0; i < envs; i++)
             {
                 var slot = slots[i];
+                if (slot.Sim is { CommitRootAction: >= 0 } cSim && actions[i] != cSim.CommitRootAction)
+                    throw new InvalidOperationException(
+                        $"Commit-Start step-0 invariant violation on slot {i}: expected commit_root_action={cSim.CommitRootAction}, got action={actions[i]}");
                 var (winsBefore, lossesBefore, potentialBefore) = (slot.Observation!.Wins, slot.Observation.Losses, slot.ShapingPotential);
                 var before = slot.Observation;
                 slot.Step(FromRecordIndex(slot.Pending?.Options.Count ?? 0, actions[i]));
@@ -946,7 +1454,7 @@ public static class EnvServer
     /// <summary>Train boards repeated as many times as the copies file says (shared, not cloned).</summary>
     /// <summary>One CPU scorer is shared by the env-server processes in a vector environment.
     /// The run thread samples the same board used for the simulator potential.</summary>
-    private sealed class RealPhiClient : IDisposable
+    internal sealed class RealPhiClient : IDisposable
     {
         private readonly System.Net.Sockets.NetworkStream _stream;
         private readonly BinaryReader _reader;
@@ -986,7 +1494,7 @@ public static class EnvServer
         }
     }
 
-    private static GhostPool Weighted(string ghostsPath, string copiesPath, string? evalFrom)
+    private static GhostPool Weighted(string ghostsPath, string copiesPath, string? evalFrom, string? trainBefore = null)
     {
         var copies = File.ReadLines(copiesPath).Select(l => l.Split('\t'))
             .Where(f => f.Length >= 2 && int.TryParse(f[0], out _))
@@ -995,22 +1503,25 @@ public static class EnvServer
         var repeated = pool.Boards.SelectMany((b, i) => Enumerable.Repeat(b, copies.GetValueOrDefault(i))).ToList();
         pool.Boards.Clear();
         pool.Boards.AddRange(repeated);
-        return pool.Where(b => GhostPool.Trains(b, evalFrom));
+        return pool.Where(b => GhostPool.Trains(b, evalFrom, trainBefore));
     }
 
     /// <summary>Run data, the opponents of the split, the bot's prior (train boards) and the vocabulary.</summary>
     private static (RunData, GhostPool, Prior, RunConfig, Dictionary<Guid, int>) World(
-        string dbPath, string? ghostsPath, string hero, string split, string? evalFrom, string? tierFile)
+        string dbPath, string? ghostsPath, string hero, string split, string? evalFrom, string? tierFile, string? trainBefore = null)
     {
         var data = RunData.Load(dbPath);
         var all = GhostPool.Load(ghostsPath ?? throw new ArgumentException("--ghosts PATH"));
-        var train = all.Where(b => GhostPool.Trains(b, evalFrom));
+        var train = all.Where(b => GhostPool.Trains(b, evalFrom, trainBefore));
         var opponents = split switch
         {
             "eval" => all.Where(b => GhostPool.Evals(b, evalFrom)),
             "all" => all,
             _ => train,
         };
+        if ((evalFrom is not null || trainBefore is not null) && opponents.Boards.Count == 0)
+            throw new InvalidOperationException(
+                $"No opponent boards remain for split={split}, eval_from={evalFrom ?? "null"}, train_before={trainBefore ?? "null"}");
         var config = new RunConfig { Hero = hero };
         tierFile ??= RunConfig.DefaultEncounters;
         if (File.Exists(tierFile)) config.EncounterTiersByDay = JObject.Parse(File.ReadAllText(tierFile));
@@ -1079,7 +1590,10 @@ public static class EnvServer
         var hero = Arg("--hero") ?? "Vanessa";
         var split = Arg("--split") ?? "train";
         var evalFrom = Arg("--eval-from");
-        var (data, opponents, prior, config, vocab) = World(dbPath, Arg("--ghosts"), hero, split, evalFrom, Arg("--encounter-tiers"));
+        var trainBefore = Arg("--train-before");
+        if (evalFrom is not null) GhostPool.ValidateIsoDate(evalFrom, "--eval-from");
+        if (trainBefore is not null) GhostPool.ValidateIsoDate(trainBefore, "--train-before");
+        var (data, opponents, prior, config, vocab) = World(dbPath, Arg("--ghosts"), hero, split, evalFrom, Arg("--encounter-tiers"), trainBefore);
         var encoder = new Encoder(vocab, hero, data);
         using var file = new BinaryWriter(File.Create(Arg("--out") ?? "bot.bin"));
         var header = JsonConvert.SerializeObject(new
@@ -1169,19 +1683,92 @@ public static class EnvServer
         return (float)((won - q) * table.Gap(before.Day, before.Prestige, before.Wins, before.FatesUsed));
     }
 
+    /// <summary>Per-process thread-safe ring buffer of qualifying midgame shop snapshots for --commit-start-share.</summary>
+    internal sealed class CommitShopBank
+    {
+        public const int Capacity = 256;    // [ORIGIN: HEURISTIC_PRIOR — per-process ring buffer size]
+        public const int MinEntries = 8;    // [ORIGIN: HEURISTIC_PRIOR — minimum entries before sampling to avoid repeat bias]
+        public sealed record Entry(byte[] SnapBytes, RunSimulator.CommitPrefixStep[] PrefixSteps, int Day, int OfferIdx, Guid CardId, string Tier, int Price);
+
+        private readonly Entry[] _ring = new Entry[Capacity];
+        private int _count;
+        private int _writeIdx;
+        private readonly object _lock = new();
+        private readonly Random _pickRng;
+        private int _starts, _skips, _keptPastHold, _winsSum, _tenWins, _aborts, _fieldRejects, _t1Fielded;
+
+        public CommitShopBank(int baseSeed) => _pickRng = new Random(Seeds.Of(baseSeed, Seeds.Stream.CommitStart, 1));
+
+        public int Count { get { lock (_lock) return _count; } }
+        public int Starts => Volatile.Read(ref _starts);
+        public int Skips => Volatile.Read(ref _skips);
+        public int KeptPastHold => Volatile.Read(ref _keptPastHold);
+        public int WinsSum => Volatile.Read(ref _winsSum);
+        public int TenWins => Volatile.Read(ref _tenWins);
+        public int Aborts => Volatile.Read(ref _aborts);
+        public int FieldRejects => Volatile.Read(ref _fieldRejects);
+        public int T1Fielded => Volatile.Read(ref _t1Fielded);
+
+        public int PickOfferIndex(int candidateCount)
+        {
+            if (candidateCount <= 0) throw new ArgumentOutOfRangeException(nameof(candidateCount));
+            lock (_lock) return _pickRng.Next(candidateCount);
+        }
+
+        public void Add(Entry entry)
+        {
+            lock (_lock)
+            {
+                _ring[_writeIdx] = entry;
+                _writeIdx = (_writeIdx + 1) % Capacity;
+                if (_count < Capacity) _count++;
+            }
+        }
+
+        public bool TrySample(Random rng, out Entry? entry)
+        {
+            lock (_lock)
+            {
+                if (_count < MinEntries) { entry = null; return false; }
+                entry = _ring[rng.Next(_count)];
+                return true;
+            }
+        }
+
+        public void NoteStart() => Interlocked.Increment(ref _starts);
+        public void NoteSkip() => Interlocked.Increment(ref _skips);
+        public void NoteAbort() => Interlocked.Increment(ref _aborts);
+        public void NoteFieldReject() => Interlocked.Increment(ref _fieldRejects);
+        public void NoteT1Fielded() => Interlocked.Increment(ref _t1Fielded);
+        public void NoteFinished(int wins, bool tenWin, bool keptPastHold)
+        {
+            Interlocked.Add(ref _winsSum, wins);
+            if (tenWin) Interlocked.Increment(ref _tenWins);
+            if (keptPastHold) Interlocked.Increment(ref _keptPastHold);
+        }
+    }
+
     /// <summary>One run on its own thread, paused at every decision.</summary>
-    private sealed class Slot : IRunPolicy
+    internal sealed class Slot : IRunPolicy
     {
         private readonly Func<int, RunSimulator> _make;
+        private readonly Func<int, int, RunSimulator?>? _makeCommit;
+        private readonly Action? _onCommitStart;
+        private readonly Action? _onCommitAbort;
         private readonly SemaphoreSlim _toRun = new(0), _toServer = new(0);
         private readonly int _firstSeed, _stride;
         private int _action, _episode;
         private int _seedOrigin;
         private int? _resetSeed;
+        private RunSimulator.RunDaySnapshot? _resetSnapshot;
+        private int? _resetSparringOverride;
         private sealed class ReplayRestart : Exception { }
         public int CurrentSeed { get; private set; }
         private RunSimulator? _sim;
         public RunSimulator? Sim => _sim;
+        private bool _yieldedDecisionThisRun;
+        private bool _isCommitEpisode;
+        private bool _commitStartCounted;
 
         public Decision? Pending;
         public RunObservation? Observation;
@@ -1189,6 +1776,7 @@ public static class EnvServer
         public List<(Held Held, int Socket)>? Placement;
         public bool Finished;
         public (int Wins, int Losses, int Days) Totals;
+        public (int PinBeamHit, int PinForcedSwap, int PinUnsatisfied, int ProviderFallbacks, int VersusPickCalls) LastFinishedTelemetry;
         /// <summary>exp-171: the run's PotentialWins when Observation was taken.</summary>
         public (int Won, int Fights) SparringWins;
 
@@ -1196,18 +1784,30 @@ public static class EnvServer
         private double _realPotential;
         public double ShapingPotential => _realPhi is null ? Observation!.Potential : _realPotential;
 
-        public Slot(Func<int, RunSimulator> make, int firstSeed, int stride, RealPhiClient? realPhi)
-            => (_make, _firstSeed, _seedOrigin, _stride, _realPhi) = (make, firstSeed, firstSeed, stride, realPhi);
+        public Slot(Func<int, RunSimulator> make, int firstSeed, int stride, RealPhiClient? realPhi,
+                    Func<int, int, RunSimulator?>? makeCommit = null, Action? onCommitStart = null, Action? onCommitAbort = null)
+            => (_make, _firstSeed, _seedOrigin, _stride, _realPhi, _makeCommit, _onCommitStart, _onCommitAbort)
+               = (make, firstSeed, firstSeed, stride, realPhi, makeCommit, onCommitStart, onCommitAbort);
 
         public int Choose(RunSimulator run, Decision decision)
         {
+            if (run.TryConsumeCommitPrefixAction(decision, out var bootstrapAction))
+                return bootstrapAction;
+            if (run.CommitBootstrapPending)
+                throw new RunSimulator.CommitBootstrapAbortedException($"Slot.Choose reached while CommitBootstrapPending=true (kind={decision.Kind})");
+            _yieldedDecisionThisRun = true;
+            if (_isCommitEpisode && !_commitStartCounted && (run.CommitRootAction >= 0 || run.CommitUid > 0))
+            {
+                _commitStartCounted = true;
+                _onCommitStart?.Invoke();
+            }
             Pending = decision;
             Observation = run.Observe();
             Placement = run.Placement();
             SparringWins = run.PotentialWins;
             _toServer.Release();
             _toRun.Wait();
-            if (_resetSeed.HasValue) throw new ReplayRestart();
+            if (_resetSeed.HasValue || _resetSnapshot is not null) throw new ReplayRestart();
             return _action;
         }
 
@@ -1229,6 +1829,8 @@ public static class EnvServer
 
         public void ResetTo(int seed)
         {
+            _resetSnapshot = null;
+            _resetSparringOverride = null;
             _resetSeed = seed;
             Step(0);
             // Step installed the old simulator's main-thread context. An empty
@@ -1236,39 +1838,144 @@ public static class EnvServer
             _sim?.InstallTransforms();
         }
 
+        public void ResetToSnapshot(RunSimulator.RunDaySnapshot snap, int sparringOverride)
+        {
+            _resetSnapshot = snap;
+            _resetSparringOverride = sparringOverride > 0 ? sparringOverride : null;
+            _resetSeed = snap.RunSeed;
+            Step(0);
+            _sim?.InstallTransforms();
+        }
+
         public void ReseedFuture(int futureSeed) => _sim?.ReseedFuture(futureSeed);
+
+        public void SetInPrefixReplay(bool active)
+        {
+            if (_sim is not null) _sim.InPrefixReplay = active;
+        }
+
+        public void RefreshObservation()
+        {
+            if (_sim is null) return;
+            Observation = _sim.Observe();
+            Placement = _sim.Placement();
+            SparringWins = _sim.PotentialWins;
+        }
+
+        public void SetSparringOverride(int sparringOverride, bool rescorePotential)
+        {
+            if (_sim is null) return;
+            _sim.SetSparringOverride(sparringOverride, rescorePotential);
+            if (rescorePotential)
+            {
+                if (_realPhi is not null) _realPotential = _realPhi.Score(_sim);
+                Observation = _sim.Observe();
+                SparringWins = _sim.PotentialWins;
+            }
+        }
 
         private void Loop()
         {
             while (true)
             {
-                if (_resetSeed is { } seed)
+                RunSimulator.RunDaySnapshot? startSnap = null;
+                int? sparringOverride = null;
+                var isSnapshotEpisode = false;
+                if (_resetSnapshot is { } snap)
+                {
+                    startSnap = snap;
+                    sparringOverride = _resetSparringOverride;
+                    isSnapshotEpisode = true;
+                    _resetSnapshot = null;
+                    _resetSparringOverride = null;
+                    _resetSeed = null;
+                }
+                else if (_resetSeed is { } seed)
                 {
                     _seedOrigin = seed;
                     _episode = 0;
                     _resetSeed = null;
                 }
                 Finished = false;
-                CurrentSeed = _seedOrigin + _episode * _stride;
-                _sim = _make(CurrentSeed);
-                _sim.Policy = this;
-                if (_realPhi is not null)
+                _yieldedDecisionThisRun = false;
+                _commitStartCounted = false;
+                CurrentSeed = isSnapshotEpisode ? startSnap!.RunSeed : _seedOrigin + _episode * _stride;
+                JObject result = null!;
+                var completed = false;
+                if (!isSnapshotEpisode && _makeCommit is not null)
                 {
-                    _realPotential = 0;
-                    _sim.ObservePotentialBoard = run => _realPotential = _realPhi.Score(run);
+                    const int MaxCommitRetries = 4;
+                    for (var attempt = 0; attempt < MaxCommitRetries; attempt++)
+                    {
+                        var commitSim = _makeCommit(CurrentSeed, attempt);
+                        if (commitSim is null) break;
+                        _isCommitEpisode = true;
+                        _yieldedDecisionThisRun = false;
+                        _commitStartCounted = false;
+                        _sim = commitSim;
+                        _sim.Policy = this;
+                        if (_realPhi is not null)
+                        {
+                            _realPotential = 0;
+                            _sim.ObservePotentialBoard = run => _realPotential = _realPhi.Score(run);
+                        }
+                        try
+                        {
+                            result = _sim.Run(CurrentSeed);
+                            if (!_yieldedDecisionThisRun)
+                                throw new RunSimulator.CommitBootstrapAbortedException("Commit-Start episode finished before yielding step-0 decision");
+                            completed = true;
+                            break;
+                        }
+                        catch (ReplayRestart)
+                        {
+                            completed = false;
+                            goto RestartLoop;
+                        }
+                        catch (RunSimulator.CommitBootstrapAbortedException)
+                        {
+                            _onCommitAbort?.Invoke();
+                            _isCommitEpisode = false;
+                            _commitStartCounted = false;
+                            _yieldedDecisionThisRun = false;
+                            continue;
+                        }
+                    }
                 }
-                JObject result;
-                try { result = _sim.Run(CurrentSeed); }
-                catch (ReplayRestart) { continue; }
-                _episode++;
+                if (!completed)
+                {
+                    _isCommitEpisode = false;
+                    _commitStartCounted = false;
+                    _yieldedDecisionThisRun = false;
+                    _sim = _make(CurrentSeed);
+                    if (startSnap is not null)
+                    {
+                        _sim.StartFromSnapshot = startSnap;
+                        _sim.SparringPartnersOverride = sparringOverride;
+                        _sim.OnQualifyingCommitShop = null;
+                        _sim.CommitOfferPicker = null;
+                    }
+                    _sim.Policy = this;
+                    if (_realPhi is not null)
+                    {
+                        _realPotential = 0;
+                        _sim.ObservePotentialBoard = run => _realPotential = _realPhi.Score(run);
+                    }
+                    try { result = _sim.Run(CurrentSeed); }
+                    catch (ReplayRestart) { continue; }
+                }
+                if (!isSnapshotEpisode) _episode++;
                 Observation = _sim.Observe();
                 Placement = _sim.Placement();
                 SparringWins = _sim.PotentialWins;
                 Totals = ((int)result["wins"]!, (int)result["losses"]!, (int)result["lastDay"]!);
+                LastFinishedTelemetry = (_sim.SlotPinBeamHit, _sim.SlotPinForcedSwap, _sim.SlotPinUnsatisfied, _sim.SlotProviderFallbacks, _sim.SlotVersusPickCalls);
                 Pending = null;
                 Finished = true;
                 _toServer.Release();
                 _toRun.Wait();
+                continue;
+                RestartLoop: ;
             }
         }
     }
@@ -1309,8 +2016,18 @@ public static class EnvServer
         /// <summary>B5: append opt_pool[O*PL] after ent_pos, ent_x and opt_x (env-server --pools).</summary>
         public EncounterPools? Pools;
 
-        /// <summary>exp-085: how many likeliest pool cards per option go into the record.</summary>
-        public const int PoolCards = 16;
+        /// <summary>Opt-in --monster-ast: populate opt_pool and opt_pool_card/tier/w for op.Kind == "monster".</summary>
+        public bool MonsterAst;
+
+        /// <summary>Opt-in --sell-opt-ent: bind every "sell" option's opt_ent[o] to its exact Board(1)/Stash(4) entity slot.</summary>
+        public bool SellOptEnt;
+
+        /// <summary>Opt-in --window-buys: bind window-buy options to ent_type==5 and encode sell_row=2 staging.</summary>
+        public bool WindowBuys;
+
+        /// <summary>exp-085 / V4: how many likeliest pool cards per option go into the record (default 16; V4 uses 48).</summary>
+        public const int DefaultPoolCards = 16;
+        public int PoolCards = DefaultPoolCards;
 
         private static readonly HashSet<string> PoolKinds = new() { "merchant", "event", "pedestal", "step", "levelup" };
 
@@ -1523,27 +2240,287 @@ public static class EnvServer
             return at >= 0 && board.Count + at < E ? board.Count + at : -1;
         }
 
-        /// <summary>The entity index Write gives each option in Decision.Targets (board first, then stash), -1 otherwise.</summary>
+        /// <summary>Computes ent_sold[E] (uint8 0/1) and sell_row (0=normal, 1=sell-target, 2=window-buy staging).
+        /// For sell_row=2: marks both the committed window target (ent_type==5) and each staged held item (ent_type in {1,4}).
+        /// Throws InvalidOperationException if any liquidation target or staged held item cannot be resolved in [0, E).</summary>
+        public byte[] SoldEntities(RunObservation o, Decision? decision, out byte sellRow)
+        {
+            var flags = new byte[E];
+            if (decision?.LiquidationTarget is { } liqTarget)
+            {
+                sellRow = 2;
+                var board = o.Board.Take(10).ToList();
+                var stash = o.Stash.Take(10).ToList();
+                var skillsCount = Math.Min(12, o.Skills.Count);
+                var heldCount = board.Count + stash.Count + skillsCount;
+                var socketsCount = Math.Min(Math.Max(0, E - heldCount), o.Sockets.Count);
+                var windowStart = heldCount + socketsCount;
+                var windowCap = Math.Max(0, E - windowStart);
+                var windowList = o.Window;
+                var winIdx = -1;
+                if (windowList is not null)
+                {
+                    var lim = Math.Min(windowCap, windowList.Count);
+                    for (var i = 0; i < lim; i++)
+                        if (ReferenceEquals(windowList[i], liqTarget)) { winIdx = i; break; }
+                }
+                if (winIdx < 0)
+                    throw new InvalidOperationException(
+                        $"WindowBuys: LiquidationTarget {liqTarget.Card.Name}@{liqTarget.Tier} not found in encoded window (windowStart={windowStart}, windowCap={windowCap}, windowCount={windowList?.Count ?? 0})");
+                var targetEntIdx = windowStart + winIdx;
+                if (targetEntIdx < 0 || targetEntIdx >= E)
+                    throw new InvalidOperationException($"WindowBuys: targetEntIdx={targetEntIdx} out of [0, {E})");
+                flags[targetEntIdx] = 1;
+                if (decision.StagedForSale is { Count: > 0 } staged)
+                {
+                    foreach (var h in staged)
+                    {
+                        var at = board.FindIndex(x => ReferenceEquals(x, h));
+                        if (at < 0)
+                        {
+                            var s = stash.FindIndex(x => ReferenceEquals(x, h));
+                            if (s >= 0 && board.Count + s < E) at = board.Count + s;
+                        }
+                        if (at < 0 || at >= E)
+                            throw new InvalidOperationException(
+                                $"WindowBuys: staged item {h.Card.Name}@{h.Tier} not found in encoded Board({board.Count})/Stash({stash.Count})");
+                        flags[at] = 1;
+                    }
+                }
+                return flags;
+            }
+            if (decision?.Sold is not null)
+            {
+                sellRow = 1;
+                var sold = SoldEntity(o, decision);
+                if (sold >= 0 && sold < E) flags[sold] = 1;
+                return flags;
+            }
+            sellRow = 0;
+            return flags;
+        }
+
+        /// <summary>The entity index Write gives each option: Decision.Targets (PickTargets/AskSellTarget),
+        /// BoundHeld for "sell" options (--sell-opt-ent / --window-buys staging), and BoundWindowOffer for
+        /// deficit "buy" options (--window-buys); -1 otherwise.
+        /// Throws InvalidOperationException if any bound sell option violates [0, E), ent_type, or ent_card invariants.</summary>
         public sbyte[] TargetEntities(RunObservation o, Decision? decision)
         {
             var map = new sbyte[O];
             Array.Fill(map, (sbyte)-1);
-            if (decision?.Targets is not { } targets || targets.Count == 0) return map;
+            if (decision is null) return map;
             var board = o.Board.Take(10).ToList();
             var stash = o.Stash.Take(10).ToList();
-            var n = Math.Min(O, targets.Count);
-            for (var i = 0; i < n; i++)
+            if (decision.Targets is { Count: > 0 } targets)
             {
-                var t = targets[i];
-                var at = board.FindIndex(h => ReferenceEquals(h, t));
-                if (at < 0)
+                var n = Math.Min(O, targets.Count);
+                for (var i = 0; i < n; i++)
                 {
-                    var s = stash.FindIndex(h => ReferenceEquals(h, t));
-                    if (s >= 0 && board.Count + s < E) at = board.Count + s;
+                    var t = targets[i];
+                    var at = board.FindIndex(h => ReferenceEquals(h, t));
+                    if (at < 0)
+                    {
+                        var s = stash.FindIndex(h => ReferenceEquals(h, t));
+                        if (s >= 0 && board.Count + s < E) at = board.Count + s;
+                    }
+                    map[i] = at >= 0 ? (sbyte)at : (sbyte)-1;
                 }
-                map[i] = at >= 0 ? (sbyte)at : (sbyte)-1;
+            }
+            if (!SellOptEnt && !WindowBuys) return map;
+
+            var options = decision.Options;
+            if (options.Count > O) options = options.Take(O - 1).Append(options[^1]).ToList();
+            var skillsCount = Math.Min(12, o.Skills.Count);
+            var heldCount = board.Count + stash.Count + skillsCount;
+            var socketsCount = Math.Min(Math.Max(0, E - heldCount), o.Sockets.Count);
+            var windowStart = heldCount + socketsCount;
+            var windowCap = Math.Max(0, E - windowStart);
+
+            for (var i = 0; i < options.Count; i++)
+            {
+                var op = options[i];
+                if (op.Kind == "sell" && (SellOptEnt || op.BoundHeld is not null))
+                {
+                    if (op.BoundHeld is not { } held)
+                        throw new InvalidOperationException($"SellOptEnt: sell option {i} missing BoundHeld");
+                    var isStash = false;
+                    var entIdx = board.FindIndex(h => ReferenceEquals(h, held));
+                    if (entIdx < 0)
+                    {
+                        var sIdx = stash.FindIndex(h => ReferenceEquals(h, held));
+                        if (sIdx >= 0) { entIdx = board.Count + sIdx; isStash = true; }
+                    }
+                    if (entIdx < 0 || entIdx >= E)
+                        throw new InvalidOperationException(
+                            $"SellOptEnt: sell option {i} ({held.Card.Name}@{held.Tier}) resolved to entIdx={entIdx} outside [0, {E})");
+                    var actualType = entIdx < board.Count ? 1 : 4;
+                    var expectedType = isStash ? 4 : 1;
+                    if (actualType != expectedType)
+                        throw new InvalidOperationException(
+                            $"SellOptEnt: sell option {i} ent_type={actualType} != expected {expectedType}");
+                    var actualVid = Index(held.Card.Id);
+                    var expectedVid = Index(op.Card);
+                    if (actualVid != expectedVid)
+                        throw new InvalidOperationException(
+                            $"SellOptEnt: sell option {i} ent_card={actualVid} != option vid={expectedVid}");
+                    map[i] = (sbyte)entIdx;
+                }
+                else if (op.BoundWindowOffer is { } winOffer)
+                {
+                    var windowList = o.Window;
+                    if (windowList is null)
+                        throw new InvalidOperationException($"WindowBuys: buy option {i} has BoundWindowOffer but RunObservation.Window is null");
+                    var winIdx = -1;
+                    for (var wi = 0; wi < windowList.Count; wi++)
+                        if (ReferenceEquals(windowList[wi], winOffer)) { winIdx = wi; break; }
+                    if (winIdx < 0)
+                        throw new InvalidOperationException(
+                            $"WindowBuys: buy option {i} ({winOffer.Card.Name}@{winOffer.Tier}) missing from RunObservation.Window");
+                    if (winIdx >= windowCap)
+                        throw new InvalidOperationException(
+                            $"WindowBuys: buy option {i} ({winOffer.Card.Name}@{winOffer.Tier}) winIdx={winIdx} >= windowCap={windowCap} (windowStart={windowStart}, E={E})");
+                    var entIdx = windowStart + winIdx;
+                    if (entIdx < 0 || entIdx >= E)
+                        throw new InvalidOperationException($"WindowBuys: buy option {i} entIdx={entIdx} outside [0, {E})");
+                    var actualVid = Index(windowList[winIdx].Card.Id);
+                    var expectedVid = Index(op.Card);
+                    if (actualVid != expectedVid)
+                        throw new InvalidOperationException(
+                            $"WindowBuys: buy option {i} window ent_card={actualVid} != option vid={expectedVid}");
+                    map[i] = (sbyte)entIdx;
+                }
             }
             return map;
+        }
+
+        /// <summary>Writes int32[E] per-instance Held.Uid matching Encoder.Write entity order:
+        /// board (ent_type==1, Take(10)), stash (ent_type==4, Take(10)), skills (ent_type==2, Take(12)) get h.Uid >= 1;
+        /// sockets (ent_type==3), shop window (ent_type==5), and padding (ent_type==0) get 0.
+        /// Throws InvalidOperationException if any held entity has Uid <= 0 or duplicate Uid.</summary>
+        public void WriteEntityUids(BinaryWriter w, RunObservation o)
+        {
+            Span<int> uids = stackalloc int[E];
+            uids.Clear();
+            var idx = 0;
+            static void PutHeld(Span<int> buf, ref int count, Held h, string zone)
+            {
+                var u = h.Uid;
+                if (u <= 0)
+                    throw new InvalidOperationException($"EmitEntUid: {zone} entity {h.Card.Name}@{h.Tier} has invalid Uid={u}");
+                for (var prev = 0; prev < count; prev++)
+                    if (buf[prev] == u)
+                        throw new InvalidOperationException($"EmitEntUid: duplicate Uid={u} on {zone} entity {h.Card.Name}@{h.Tier}");
+                buf[count++] = u;
+            }
+            var bLim = Math.Min(10, o.Board.Count);
+            for (var i = 0; i < bLim; i++) PutHeld(uids, ref idx, o.Board[i], "board");
+            var stLim = Math.Min(10, o.Stash.Count);
+            for (var i = 0; i < stLim; i++) PutHeld(uids, ref idx, o.Stash[i], "stash");
+            var skLim = Math.Min(12, o.Skills.Count);
+            for (var i = 0; i < skLim; i++) PutHeld(uids, ref idx, o.Skills[i], "skill");
+            for (var i = 0; i < E; i++) w.Write(uids[i]);
+        }
+
+        /// <summary>Sideband widths for --universal-custom-obs:
+        /// ent_custom float32[E, 8] (1280 B) + global_symlog float32[5] (20 B) = 1300 B.
+        /// [ORIGIN: DERIVED — Custom_0..5 symlog10 + 2 quest progress fractions + 5 global symlog10 stats]</summary>
+        public const int CustomCols = 8;
+        public const int GlobalSymlogCols = 5;
+        public const int UniversalCustomBytes = E * CustomCols * 4 + GlobalSymlogCols * 4;
+        private static readonly ECardAttributeType[] UniversalCustomAttrs =
+        {
+            ECardAttributeType.Custom_0, ECardAttributeType.Custom_1, ECardAttributeType.Custom_2,
+            ECardAttributeType.Custom_3, ECardAttributeType.Custom_4, ECardAttributeType.Custom_5,
+        };
+
+        /// <summary>Symlog base-10 transform: sign(x) * log10(1 + |x|).
+        /// [ORIGIN: DERIVED — symlog10(x)=sign(x)*log10(1+|x|) eliminates 10-30x late-game linear spikes]</summary>
+        private static float Symlog10(float v) => MathF.Sign(v) * MathF.Log10(1f + MathF.Abs(v));
+
+        /// <summary>Writes --universal-custom-obs sideband in exact Encoder.Write entity order:
+        /// 1. ent_custom: float32[E, 8] (row-major, 1280 bytes):
+        ///    [0..5] Symlog10(CardRules.Attribute(card, tier, Custom_k) + gains[Custom_k]) for k=0..5 (zero card-name whitelist),
+        ///    [6]    quest_completed_frac = completed / total in [0, 1] (0 if card has no quests),
+        ///    [7]    quest_active_progress = clamp(cur / target, 0, 1) for first incomplete quest (1 if all complete, 0 if no quests).
+        ///    Entity order matches Write(): Board.Take(10), Stash.Take(10), Skills.Take(12), Sockets.Take(E-n), Window.Take(E-n), padding zeros.
+        /// 2. global_symlog: float32[5] (20 bytes): Symlog10([Gold, Income, HealthMax, Regen, Shield]).
+        /// Throws InvalidOperationException if any emitted float is non-finite.</summary>
+        public void WriteUniversalCustomObs(BinaryWriter w, RunObservation o)
+        {
+            Span<float> entCustom = stackalloc float[E * CustomCols];
+            entCustom.Clear();
+            var idx = 0;
+
+            void PutEntity(Span<float> buf, ref int count, RunData.CardMeta card, string tier, Held? h)
+            {
+                var baseOff = count * CustomCols;
+                for (var k = 0; k < UniversalCustomAttrs.Length; k++)
+                {
+                    var attr = UniversalCustomAttrs[k];
+                    var rawVal = CardRules.Attribute(card, tier, attr.ToString()) + (h is not null ? h.Gain(attr) : 0);
+                    buf[baseOff + k] = Symlog10(rawVal);
+                }
+                var quests = Quests(card);
+                if (quests.Count > 0)
+                {
+                    var completed = 0;
+                    var hasActive = false;
+                    var activeProg = 0f;
+                    for (var q = 0; q < quests.Count; q++)
+                    {
+                        var (qAttr, qTarget) = quests[q];
+                        var cur = CardRules.Attribute(card, tier, qAttr.ToString()) + (h is not null ? h.Gain(qAttr) : 0);
+                        if (qTarget <= 0 || cur >= qTarget)
+                        {
+                            completed++;
+                        }
+                        else if (!hasActive)
+                        {
+                            activeProg = Math.Clamp(cur / (float)qTarget, 0f, 1f);
+                            hasActive = true;
+                        }
+                    }
+                    buf[baseOff + 6] = completed / (float)quests.Count;
+                    buf[baseOff + 7] = hasActive ? activeProg : 1f;
+                }
+                count++;
+            }
+
+            var bLim = Math.Min(10, o.Board.Count);
+            for (var i = 0; i < bLim; i++) { var h = o.Board[i]; PutEntity(entCustom, ref idx, h.Card, h.Tier, h); }
+            var stLim = Math.Min(10, o.Stash.Count);
+            for (var i = 0; i < stLim; i++) { var h = o.Stash[i]; PutEntity(entCustom, ref idx, h.Card, h.Tier, h); }
+            var skLim = Math.Min(12, o.Skills.Count);
+            for (var i = 0; i < skLim; i++) { var h = o.Skills[i]; PutEntity(entCustom, ref idx, h.Card, h.Tier, h); }
+            var sockLim = Math.Min(E - idx, o.Sockets.Count);
+            for (var i = 0; i < sockLim; i++) { var s = o.Sockets[i]; PutEntity(entCustom, ref idx, s.Card, s.Tier, null); }
+            if (o.Window is { Count: > 0 } win)
+            {
+                var winLim = Math.Min(E - idx, win.Count);
+                for (var i = 0; i < winLim; i++) { var off = win[i]; PutEntity(entCustom, ref idx, off.Card, off.Tier, null); }
+            }
+
+            for (var i = 0; i < entCustom.Length; i++)
+            {
+                var v = entCustom[i];
+                if (!float.IsFinite(v))
+                    throw new InvalidOperationException($"WriteUniversalCustomObs: non-finite ent_custom[{i}]={v}");
+                w.Write(v);
+            }
+
+            Span<float> globalSymlog = stackalloc float[GlobalSymlogCols];
+            globalSymlog[0] = Symlog10(o.Gold);
+            globalSymlog[1] = Symlog10(o.Income);
+            globalSymlog[2] = Symlog10(o.HealthMax);
+            globalSymlog[3] = Symlog10(o.Regen);
+            globalSymlog[4] = Symlog10(o.Shield);
+            for (var i = 0; i < globalSymlog.Length; i++)
+            {
+                var v = globalSymlog[i];
+                if (!float.IsFinite(v))
+                    throw new InvalidOperationException($"WriteUniversalCustomObs: non-finite global_symlog[{i}]={v}");
+                w.Write(v);
+            }
         }
 
         public void Write(BinaryWriter w, RunObservation o, Decision? decision, float reward, bool done,
@@ -1587,7 +2564,10 @@ public static class EnvServer
             {
                 entities.Add((Index(offer.Card.Id), TierIndex(offer.Tier), 5, Features(offer.Card, offer.Tier)));
                 positions.Add(0);
-                window.Add((new Held { Card = offer.Card, Tier = offer.Tier, Enchantment = offer.Enchantment }, offer.Price - o.Gold));
+                var shortBy = decision?.LiquidationTarget is { } liqTarget && ReferenceEquals(offer, liqTarget)
+                    ? Math.Max(0, offer.Price - (o.Gold + decision.StagedGold))
+                    : offer.Price - o.Gold;
+                window.Add((new Held { Card = offer.Card, Tier = offer.Tier, Enchantment = offer.Enchantment }, shortBy));
             }
             for (var i = 0; i < E; i++) w.Write(i < entities.Count ? entities[i].Card : 0);
             for (var i = 0; i < E; i++) w.Write(i < entities.Count ? entities[i].Tier : 0);
@@ -1633,21 +2613,40 @@ public static class EnvServer
                 for (var i = 0; i < O; i++)
                 {
                     var op = i < options.Count ? options[i] : null;
-                    var source = op is null ? null : PoolKinds.Contains(op.Kind) ? op.Encounter : op.Kind == "reroll" ? decision!.Source : null;
-                    var pool = source is { } id ? Pools.For(id, o) : null;
+                    float[]? pool;
+                    if (MonsterAst && op?.Kind == "monster")
+                    {
+                        var encId = op.Encounter ?? throw new InvalidOperationException($"MonsterAst: monster option {i} missing Encounter id");
+                        pool = Pools.ForMonster(encId, o);
+                    }
+                    else
+                    {
+                        var source = op is null ? null : PoolKinds.Contains(op.Kind) ? op.Encounter : op.Kind == "reroll" ? decision!.Source : null;
+                        pool = source is { } id ? Pools.For(id, o) : null;
+                    }
                     for (var j = 0; j < EncounterPools.PL; j++) w.Write(pool?[j] ?? 0f);
                 }
             if (Pools is not null)
             {
-                var tops = new List<(RunData.CardMeta Card, string Tier, float Share)>[O];
+                var tops = new List<(Guid CardId, string Tier, float Share)>[O];
                 for (var i = 0; i < O; i++)
                 {
                     var op = i < options.Count ? options[i] : null;
-                    var source = op is null ? null : PoolKinds.Contains(op.Kind) ? op.Encounter : op.Kind == "reroll" ? decision!.Source : null;
-                    tops[i] = source is { } id ? Pools.Top(id, o, PoolCards) : new();
+                    if (MonsterAst && op?.Kind == "monster")
+                    {
+                        var encId = op.Encounter ?? throw new InvalidOperationException($"MonsterAst: monster option {i} missing Encounter id");
+                        tops[i] = Pools.TopMonster(encId, PoolCards);
+                    }
+                    else
+                    {
+                        var source = op is null ? null : PoolKinds.Contains(op.Kind) ? op.Encounter : op.Kind == "reroll" ? decision!.Source : null;
+                        tops[i] = source is { } id
+                            ? Pools.Top(id, o, PoolCards).Select(t => (t.Card.Id, t.Tier, t.Share)).ToList()
+                            : new();
+                    }
                 }
                 for (var i = 0; i < O; i++)
-                    for (var j = 0; j < PoolCards; j++) w.Write(j < tops[i].Count ? Index(tops[i][j].Card.Id) : 0);
+                    for (var j = 0; j < PoolCards; j++) w.Write(j < tops[i].Count ? Index(tops[i][j].CardId) : 0);
                 for (var i = 0; i < O; i++)
                     for (var j = 0; j < PoolCards; j++) w.Write(j < tops[i].Count ? TierIndex(tops[i][j].Tier) : 0);
                 for (var i = 0; i < O; i++)

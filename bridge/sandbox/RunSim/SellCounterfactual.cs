@@ -123,7 +123,7 @@ public sealed partial class RunSimulator
         var (goldSnap, xpSnap, levelSnap, healthSnap, incomeSnap, prestigeSnap, regenSnap) =
             (_gold, _xp, _level, _healthMax, _income, _prestige, _regen);
         var (healthTodaySnap, healthHourSnap) = (_healthMaxToday, _healthMaxThisHour);
-        var (rerollSnap, lastAcqSnap, seedCounterSnap) = (_rerollEncounters, _lastAcquired, _seedCounter);
+        var (rerollSnap, lastAcqSnap, seedCounterSnap, nextHeldUidSnap) = (_rerollEncounters, _lastAcquired, _seedCounter, _nextHeldUid);
         var (leftmostSnap, saleLayoutSnap, saleBoardSnap, sellCandsSnap) =
             (_leftmostOverride, _saleLayout?.ToList(), _saleBoard?.ToList(), _sellCandidates?.ToList());
         var strengthWinsSnap = _strengthWins;
@@ -146,7 +146,7 @@ public sealed partial class RunSimulator
             (_gold, _xp, _level, _healthMax, _income, _prestige, _regen) =
                 (goldSnap, xpSnap, levelSnap, healthSnap, incomeSnap, prestigeSnap, regenSnap);
             (_healthMaxToday, _healthMaxThisHour) = (healthTodaySnap, healthHourSnap);
-            (_rerollEncounters, _lastAcquired, _seedCounter) = (rerollSnap, lastAcqSnap, seedCounterSnap);
+            (_rerollEncounters, _lastAcquired, _seedCounter, _nextHeldUid) = (rerollSnap, lastAcqSnap, seedCounterSnap, nextHeldUidSnap);
             _leftmostOverride = leftmostSnap;
             _saleLayout = saleLayoutSnap?.ToList();
             _saleBoard = saleBoardSnap?.ToList();

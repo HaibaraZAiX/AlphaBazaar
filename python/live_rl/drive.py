@@ -220,7 +220,7 @@ class Driver:
         self.br = self.bot.br
         self.bridge = live.Bridge(hero="Vanessa", db=db)
         self.gamedata = digest
-        self.policy = live.Champion(self.bridge.header)
+        self.policy = live.Champion(self.bridge.header, live_db=self.bridge.db)
         trial_path = os.path.join(live.CACHE, "model", "trial")
         raw_trial = open(trial_path).read().strip() if os.path.exists(trial_path) else "v0.1"
         self.model_tag = "v0.1" if raw_trial == "alphabazaar_v0_1" else (raw_trial.split("/")[-1][:14] or "RL")

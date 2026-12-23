@@ -20,7 +20,7 @@ namespace BazaarSandbox.RunSim;
 /// on or after), --seeds seeds each. The layouts: the player's own, --random random gapless ones,
 /// and each objective's pick.
 ///
-/// Objectives: output searches and checks on PlacementScore.Output (reference dummy); versus on
+/// Objectives: output searches and checks on PlacementScore.Output (LookingIN's dummy); versus on
 /// win rate against --search-vs other same-day train boards, checking its finalists against as
 /// many more (neither set is ever measured on); hybrid searches on output and checks on versus.
 /// Each can override the shared settings after a colon: h horizon ms, d defense weight, b budget,

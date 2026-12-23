@@ -41,8 +41,8 @@ public static class LiveFidelity
         var header = JsonConvert.SerializeObject(new
         {
             EnvServer.G, EnvServer.E, EnvServer.F, EnvServer.O, P = 1, XE = EnvServer.Encoder.XE, XR = EnvServer.Encoder.RunState, XC = EnvServer.Encoder.CombatState, X = EnvServer.Encoder.XO, W = 1,
-            PL = EncounterPools.PL, PK = EnvServer.Encoder.PoolCards, vocab = world.Vocab.Count + 1, envs,
-            record_bytes = LiveWorld.RecordBytes, hero = world.Hero, split = world.Split, eval_from = world.EvalFrom,
+            PL = EncounterPools.PL, PK = world.PoolCards, vocab = world.Vocab.Count + 1, envs,
+            record_bytes = world.RecordBytes, hero = world.Hero, split = world.Split, eval_from = world.EvalFrom,
             opponents = world.Opponents.Boards.Count, shaping = 0.0, placement = false, phi = true, targets = true, fates = true,
             sparring_reward = false, luck = false, crn = world.Crn, decision_kinds = EnvServer.DecisionKinds, option_kinds = EnvServer.OptionKinds,
             heroes = EnvServer.Heroes,
@@ -330,7 +330,7 @@ public static class LiveFidelity
 internal static class RecordDiff
 {
     private const int G = EnvServer.G, E = EnvServer.E, F = EnvServer.F, O = EnvServer.O;
-    private static readonly int XE = EnvServer.Encoder.XE, XO = EnvServer.Encoder.XO, PL = EncounterPools.PL, PK = EnvServer.Encoder.PoolCards;
+    private static readonly int XE = EnvServer.Encoder.XE, XO = EnvServer.Encoder.XO, PL = EncounterPools.PL, PK = EnvServer.Encoder.DefaultPoolCards;
 
     /// <summary>Field name, offset, element size, elements per entity (or option), and whether it is per entity,
     /// per option or global. reward, done and the run totals are not model inputs and are left out.</summary>

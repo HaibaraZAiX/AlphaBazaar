@@ -58,6 +58,8 @@ public sealed class RunData
     /// OnCardSold abilities. Real players sell them at once: 3 of the ghost pool's 1,300 Hero8 boards
     /// hold one when a fight starts.</summary>
     public readonly Dictionary<Guid, JObject> SoldOnPurchase = new();
+    /// <summary>Card GUIDs whose JSON row satisfies HasSelfSellTriggerRow (SoldOnPurchase bool/tag, ability trigger containing "SoldOnPurchase", or TTriggerOnCardSold with Subject.$type=="TTargetCardSelf").</summary>
+    public readonly HashSet<Guid> SelfSellTriggerCards = new();
     /// <summary>TCardPlayerEffect rows by id ("[PlayerAttributes] Add random Stove or Cooler"...).</summary>
     public readonly Dictionary<Guid, JObject> PlayerEffects = new();
     /// <summary>Items' and skills' raw rows (quests, ability prerequisites), for what Cards does not keep.</summary>
@@ -351,6 +353,7 @@ public sealed class RunData
                             .Select(e => e.Name).ToHashSet(),
                     };
                     if (type == "TCardItem" && Strings(row["HiddenTags"]).Contains("SpawnMusicNote")) data.SoldOnPurchase[id] = row;
+                    if (HasSelfSellTriggerRow(row, data.Cards[id])) data.SelfSellTriggerCards.Add(id);
                     if (type == "TCardItem" && Ticket(row) is { } ticket) data.Tickets.Add((id, ticket.Expedition, ticket.Day));
                     break;
                 case "TCardSocketEffect" or "TCardMusicNoteSocketEffect":
@@ -522,6 +525,27 @@ public sealed class RunData
         using var reader = command.ExecuteReader();
         while (reader.Read())
             yield return JObject.Parse(reader.GetString(0));
+    }
+
+    /// <summary>Returns true iff card JSON row sets SoldOnPurchase==true, carries tag/hidden-tag "SoldOnPurchase",
+    /// or has any ability trigger with $type containing "SoldOnPurchase" or ($type=="TTriggerOnCardSold" && Subject.$type=="TTargetCardSelf").</summary>
+    private static bool HasSelfSellTriggerRow(JObject row, CardMeta meta)
+    {
+        if ((bool?)row["SoldOnPurchase"] == true) return true;
+        if (meta.Tags.Contains("SoldOnPurchase") || meta.HiddenTags.Contains("SoldOnPurchase")) return true;
+        if (row["Abilities"] is JObject abilities)
+        {
+            foreach (var p in abilities.Properties())
+            {
+                if (p.Value is not JObject ability) continue;
+                var ttype = (string?)J.At(ability, "Trigger", "$type");
+                if (string.IsNullOrEmpty(ttype)) continue;
+                if (ttype.Contains("SoldOnPurchase", StringComparison.Ordinal)) return true;
+                if (ttype == "TTriggerOnCardSold" && (string?)J.At(ability, "Trigger", "Subject", "$type") == "TTargetCardSelf")
+                    return true;
+            }
+        }
+        return false;
     }
 
     private static string[] Strings(JToken? token)

@@ -1,1 +1,46 @@
-{"card_struct": [538, 7, 24, 3], "card_dim": 128, "card_encoder": "placement", "split": true, "positions": true, "board_context": true, "after_critic": true, "return_bins": 51, "conditional_pool": true, "stage_actor": true, "v3_context": true, "input_masks": true, "factorized_actions": true, "patch_embedding": true, "d": 256, "layers": 3}
+{
+  "family": "v4",
+  "d": 512,
+  "layers": 8,
+  "heads": 8,
+  "card_dim": 128,
+  "enc_dim": 32,
+  "card_struct": [
+    548,
+    7,
+    24,
+    3
+  ],
+  "qk_norm": true,
+  "input_norm": false,
+  "dropout": 0.0,
+  "return_bins": 51,
+  "after_critic": true,
+  "conditional_pool": true,
+  "stage_actor": true,
+  "factorized_actions": true,
+  "input_masks": true,
+  "patch_embedding": false,
+  "num_patches": 5,
+  "default_patch_idx": 4,
+  "critic_act": "rmsnorm_silu",
+  "critic_priv_dim": 32,
+  "patch_names": [
+    "1023",
+    "1023_event",
+    "1120",
+    "1104",
+    "1202"
+  ],
+  "db_sha256": [
+    "f4fecd4d1de16d19bc8a987a1d8a8ebbde38293fc8d77faaed1801c22520cdd1",
+    "a55c3ceb36f0e02c72110e742243a9e72101d5bdc83d672b250fac4434c437d4",
+    "9344d1dc9b749f10eeb0f29d91757bafe0d14d8be6cba53cf0beb47cd3efb236",
+    "9344d1dc9b749f10eeb0f29d91757bafe0d14d8be6cba53cf0beb47cd3efb236",
+    "87c95206f055f4f1144e13d94cf389d6cb0924b7ff538b151361dcb24928feb8"
+  ],
+  "card_vocab_path": "v4_card_vocab.json",
+  "pool_cards": 48,
+  "pool_samples": 64,
+  "pool_dedup_card": false
+}

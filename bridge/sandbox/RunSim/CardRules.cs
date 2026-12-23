@@ -26,6 +26,8 @@ public enum Lasting { Run, Day, Hour }
 /// <summary>A card the simulated player holds, with what the run has done to it.</summary>
 public sealed class Held
 {
+    /// <summary>Per-run monotonically assigned instance ID (>= 1 for simulator-owned held cards, 0 otherwise).</summary>
+    public int Uid { get; set; }
     public required RunData.CardMeta Card;
     public required string Tier;
     /// <summary>The enchantment the card carries now, a temporary one included (TemporaryEnchantment).</summary>
@@ -122,6 +124,7 @@ public sealed class Held
     /// <summary>A copy with its own layers (the bot's what-ifs restore the run from these).</summary>
     public Held Clone() => new()
     {
+        Uid = Uid,
         Card = Card, Tier = Tier, Enchantment = Enchantment,
         Deltas = new Dictionary<ECardAttributeType, int>(Deltas),
         DayDeltas = new Dictionary<ECardAttributeType, int>(DayDeltas),

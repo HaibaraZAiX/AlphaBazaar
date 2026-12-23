@@ -39,7 +39,7 @@ public static class LiveServer
         var h = JObject.FromObject(new
         {
             EnvServer.G, EnvServer.E, EnvServer.F, EnvServer.O, P = 1, XE = EnvServer.Encoder.XE, XR = EnvServer.Encoder.RunState, XC = EnvServer.Encoder.CombatState, X = EnvServer.Encoder.XO, W = 1,
-            PL = EncounterPools.PL, PK = EnvServer.Encoder.PoolCards, vocab = world.Vocab.Count + 1, envs = 1,
+            PL = EncounterPools.PL, PK = world.PoolCards, vocab = world.Vocab.Count + 1, envs = 1,
             record_bytes = world.RecordBytesWithExtras, hero = world.Hero, split = world.Split, eval_from = world.EvalFrom,
             opponents = world.Opponents.Boards.Count, shaping = 0.0, placement = false, phi = true, targets = true, fates = true,
             sparring_reward = false, luck = false, crn = world.Crn, decision_kinds = EnvServer.DecisionKinds, option_kinds = EnvServer.OptionKinds,

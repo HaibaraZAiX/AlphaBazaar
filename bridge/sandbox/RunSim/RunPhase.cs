@@ -571,7 +571,10 @@ public sealed partial class RunSimulator
                 cells += held.Cells;
             }
         // An expedition ticket waits in the stash for its day (players' boards: 937 of 956 in the stash).
-        var rest = all.Where(h => !board.Contains(h)).OrderByDescending(KeptTicket).ToList();
+        // When CommitActive, commit-locked item is ordered first in stash so it never overflows to auto-sell.
+        var rest = CommitActive
+            ? all.Where(h => !board.Contains(h)).OrderByDescending(IsCommitLocked).ThenByDescending(KeptTicket).ToList()
+            : all.Where(h => !board.Contains(h)).OrderByDescending(KeptTicket).ToList();
         _board.Clear();
         _board.AddRange(board);
         _stash.Clear();
@@ -600,6 +603,9 @@ public sealed partial class RunSimulator
             }
             else
             {
+                if (IsCommitLocked(held))
+                    throw new InvalidOperationException(
+                        $"Rebalance overflow cannot auto-sell commit-locked item {held.Card.Name} (uid={held.Uid}, day={_day}, until={CommitUntilDay})");
                 // No room anywhere: what cannot be kept is sold. Live nothing is lost before a fight,
                 // and with takes limited to the room there is (Fits) this should not happen.
                 AddGold(SellValue(held));

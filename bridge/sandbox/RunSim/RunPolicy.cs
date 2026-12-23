@@ -8,9 +8,16 @@ namespace BazaarSandbox.RunSim;
 ///   levelup:   levelup (Encounter = the reward encounter)
 ///   monster:   monster (Encounter = the combat encounter, Tier, Price = its gold)
 ///   target:    target (Card, Tier: a board item an upgrade or enchantment would go to; F3, --targets)
-/// Enchantment: the enchantment an offered card (buy, take) comes with, for the observation only.</summary>
+/// Enchantment: offered card's enchantment (buy, take), or held card's enchantment on sell options when --sell-opt-ent or --window-buys staging is active.</summary>
 public sealed record DecisionOption(string Kind, Guid? Card = null, string? Tier = null, int Price = 0, Guid? Encounter = null,
-                                    string? Enchantment = null);
+                                    string? Enchantment = null)
+{
+    /// <summary>Backing Held reference for sell options when --sell-opt-ent or --window-buys staging is active; null otherwise.</summary>
+    public Held? BoundHeld { get; init; }
+
+    /// <summary>Backing window Offer reference for deficit buy options when --window-buys is active; null otherwise.</summary>
+    public Offer? BoundWindowOffer { get; init; }
+}
 
 /// <summary>A choice the run puts to a policy: which encounter to take, what to buy, which branch
 /// of an event, which level-up reward, which monster, which loot. Source: the merchant of a policy's
@@ -26,6 +33,15 @@ public sealed record Decision(string Kind, List<DecisionOption> Options, Guid? S
 
     /// <summary>Explicit Held references backing target options (AskSellTarget / PickTargets), for env-server --opt-ent.</summary>
     public IReadOnlyList<Held>? Targets { get; init; }
+
+    /// <summary>Committed window Offer during atomic staged-liquidation (--window-buys, sell_row=2); null otherwise.</summary>
+    public Offer? LiquidationTarget { get; init; }
+
+    /// <summary>Held items staged for sale during atomic staged-liquidation (--window-buys); null otherwise.</summary>
+    public IReadOnlyList<Held>? StagedForSale { get; init; }
+
+    /// <summary>Sum of SellValue(h) over StagedForSale during atomic staged-liquidation (--window-buys); 0 otherwise.</summary>
+    public int StagedGold { get; init; }
 }
 
 /// <summary>Makes the run's decisions in place of the built-in sparring bot when set as
@@ -49,4 +65,10 @@ public sealed record RunObservation(
     /// <summary>Cards bought in this shop visit (I-164: buying and selling the same card mostly
     /// happens with the board full); empty outside a merchant.</summary>
     public IReadOnlySet<Held> BoughtThisVisit { get; init; } = new HashSet<Held>();
+    /// <summary>V3.1 pool-leak fix: active withheld card GUIDs on this day (null when no ban active).</summary>
+    public IReadOnlySet<Guid>? ActiveWithheld { get; init; } = null;
+    /// <summary>Current player out-of-combat HealthRegen (RunSimulator._regen; >= 0).</summary>
+    public int Regen { get; init; } = 0;
+    /// <summary>Current player out-of-combat Shield (0 in RunSimulator; player shield is combat-only [ORIGIN: GAME_RULE CombatEngine]).</summary>
+    public int Shield { get; init; } = 0;
 }

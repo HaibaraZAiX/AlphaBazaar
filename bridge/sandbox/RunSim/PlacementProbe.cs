@@ -37,7 +37,7 @@ public static class PlacementProbe
         var shard = IntArg("--shard", 0);
         var outPath = Arg("--out") ?? "probe.tsv";
         var climb = args.Contains("--climb");
-        // --dummy: also reference output score of each layout (the board alone against an inert
+        // --dummy: also LookingIN's output score of each layout (the board alone against an inert
         // dummy for 10 s, sandstorm off: damage + shield + heal + regen + lifesteal, 2 seeds).
         var dummy = args.Contains("--dummy");
         var dummyRules = new CombatRules

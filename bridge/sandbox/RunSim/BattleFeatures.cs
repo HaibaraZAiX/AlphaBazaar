@@ -3,10 +3,12 @@ namespace BazaarSandbox.RunSim;
 
 /// <summary>Per-card run gains for the lineup reader, never in the cached template encoder.
 /// 12 familiar attributes, Lifesteal/Freeze/Slow, then combat-read Custom_0..3 gains.
-/// Cooldown is the effective change in milliseconds, as in EnvServer's existing input.</summary>
+/// Cooldown is the effective change in milliseconds, as in EnvServer's existing input.
+/// [ORIGIN: LEGACY_PLACEMENT_MODEL_FROZEN — do not alter without retraining placement_s20]</summary>
 public static class BattleFeatures
 {
-    public const int Count = 19;
+    public const int Count = 19;  // [ORIGIN: LEGACY_PLACEMENT_MODEL_FROZEN — placement_s20 input width]
+    // [ORIGIN: LEGACY_PLACEMENT_MODEL_FROZEN — per-attribute linear divisors expected by frozen placement_s20]
     private static readonly (ECardAttributeType Type, float Scale)[] Columns = {
         (ECardAttributeType.CooldownMax, 10000), (ECardAttributeType.DamageAmount, 100),
         (ECardAttributeType.ShieldApplyAmount, 100), (ECardAttributeType.HealAmount, 100),

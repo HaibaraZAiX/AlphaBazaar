@@ -20,6 +20,8 @@ public static class Seeds
     {
         Run = 1, Intuition = 2, RunPhase = 3, MidgameStart = 4, OwnStarts = 5, Arena = 6, GhostGains = 7,
         Pvp = 8, PvpFight = 9, Shop = 10, MonsterFight = 11, Withhold = 12, BadStarts = 13, HumanStarts = 14, PivotStarts = 15, Collapse = 16, StashSeed = 17,
+        HourRng = 18, Sparring = 19, LevelUp = 20, MonsterPick = 21, Loot = 22, Encounter = 23,
+        CommitStart = 24,
     }
 
     /// <summary>A non-negative int seed from the parts, each folded in through SplitMix64.</summary>

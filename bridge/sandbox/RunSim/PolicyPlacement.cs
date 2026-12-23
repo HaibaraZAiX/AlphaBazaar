@@ -86,9 +86,13 @@ public sealed partial class RunSimulator
             cursor += held.Cells;
         }
         // What is left waits in the stash; past its cells it is sold, as in Rebalance.
+        // When CommitActive, commit-locked item is ordered first in stash so it never overflows to auto-sell.
         _stash.Clear();
         var stashCells = 0;
-        foreach (var held in kept.Concat(others).Concat(left))
+        var stashCandidates = CommitActive
+            ? kept.Concat(others).Concat(left).OrderByDescending(IsCommitLocked)
+            : kept.Concat(others).Concat(left);
+        foreach (var held in stashCandidates)
         {
             if (stashCells + held.Cells <= StashCells)
             {
@@ -97,6 +101,9 @@ public sealed partial class RunSimulator
             }
             else
             {
+                if (IsCommitLocked(held))
+                    throw new InvalidOperationException(
+                        $"PlaceByPolicy overflow cannot auto-sell commit-locked item {held.Card.Name} (uid={held.Uid}, day={_day}, until={CommitUntilDay})");
                 AddGold(SellValue(held));
                 Note("sold", $"{held.Card.Name}@{held.Tier}");
             }

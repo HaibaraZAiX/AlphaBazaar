@@ -92,7 +92,7 @@ public sealed class ModelPlacement : IPlacementProvider, IDisposable
             Pick = pick, PickObjective = objective, PickRepo = repo,
             PickVs = int.TryParse(arg("--pick-vs"), out var vs) ? vs : 8,
             PickSeeds = int.TryParse(arg("--pick-seeds"), out var k) ? k : 1,
-            PickPool = objective == "versus" ? pickPool!.Boards.GroupBy(b => b.Day).ToDictionary(g => g.Key, g => g.ToList()) : null,
+            PickPool = pickPool is not null ? pickPool.Boards.GroupBy(b => b.Day).ToDictionary(g => g.Key, g => g.ToList()) : null,
         };
     }
 
@@ -144,10 +144,21 @@ public sealed class ModelPlacement : IPlacementProvider, IDisposable
 
     /// <summary>The picked layout, then the other candidates in the model's order (play tries them in turn
     /// when one cannot be laid out, e.g. its stash would overflow).</summary>
-    public List<int[]> Ranked(PlacementProblem problem)
+    public List<int[]> Ranked(PlacementProblem problem, bool forceVersus = false)
     {
         var candidates = Candidates(problem);
-        if (Select(problem, candidates) is not { } first) return new();
+        int[]? first;
+        if (forceVersus)
+        {
+            if (PickPool is null || PickPool.Count == 0 || PickRepo is null)
+                throw new InvalidOperationException("UseVersusPicker=true requires non-empty ModelPlacement.PickPool and PickRepo");
+            first = ChooseVersus(problem, candidates);
+        }
+        else
+        {
+            first = Select(problem, candidates);
+        }
+        if (first is null) return new();
         return candidates.Where(c => !ReferenceEquals(c, first)).Prepend(first).ToList();
     }
 
@@ -280,20 +291,131 @@ public sealed partial class RunSimulator
     public Action<RunSimulator, PlacementProblem, bool>? FightProbe { get; set; }
 
     internal static int ProviderFallbacks;
+    /// <summary>Optional card GUID pinned onto board (starts[k] >= 0) in PlaceByProvider while _day < PinUntilDay.</summary>
+    public Guid? PinCardOnBoard { get; set; }
+    public int PinUntilDay { get; set; }
+    /// <summary>When true, PlaceByProvider reranks ModelPlacement candidates via ChooseVersus (toggled post-prefix via opcode 5).</summary>
+    public bool UseVersusPicker { get; set; }
 
-    private void PlaceByProvider()
+    /// <summary>Process-wide and per-run placement pin, versus-pick, and provider fallback counters.</summary>
+    internal static int PinBeamHit, PinForcedSwap, PinUnsatisfied, VersusPickCalls;
+    public int SlotPinBeamHit { get; private set; }
+    public int SlotPinForcedSwap { get; private set; }
+    public int SlotPinUnsatisfied { get; private set; }
+    public int SlotProviderFallbacks { get; private set; }
+    public int SlotVersusPickCalls { get; private set; }
+
+    private int[]? BuildPinnedLayout(
+        PlacementProblem problem,
+        List<Held> heldItems,
+        int othersCells,
+        List<int> pinIdxs,
+        int[]? baseStarts)
+    {
+        var unlockedWidth = problem.High - problem.Low + 1;
+        // Pick highest-tier (then largest-cell, then earliest) copy of the pinned card that fits unlocked width.
+        var kPin = pinIdxs
+            .Where(k => heldItems[k].Cells <= unlockedWidth)
+            .OrderByDescending(k => Array.IndexOf(RunData.TierOrder, heldItems[k].Tier))
+            .ThenByDescending(k => heldItems[k].Cells)
+            .ThenBy(k => k)
+            .DefaultIfEmpty(-1)
+            .First();
+        if (kPin < 0) return null;
+
+        var starts = Enumerable.Repeat(-1, heldItems.Count).ToArray();
+        var cursor = problem.Low;
+        starts[kPin] = cursor;
+        cursor += heldItems[kPin].Cells;
+
+        // Pack remaining items previously boarded in baseStarts first (highest tier, largest cells, leftmost),
+        // then stash items (largest cells, highest tier) so freed board cells from a displaced large item can absorb stash items.
+        IEnumerable<int> otherCandidates = baseStarts is not null && baseStarts.Length == heldItems.Count
+            ? Enumerable.Range(0, heldItems.Count)
+                .Where(k => k != kPin && baseStarts[k] >= 0)
+                .OrderByDescending(k => Array.IndexOf(RunData.TierOrder, heldItems[k].Tier))
+                .ThenByDescending(k => heldItems[k].Cells)
+                .ThenBy(k => baseStarts[k])
+                .Concat(
+                    Enumerable.Range(0, heldItems.Count)
+                        .Where(k => k != kPin && baseStarts[k] < 0)
+                        .OrderByDescending(k => heldItems[k].Cells)
+                        .ThenByDescending(k => Array.IndexOf(RunData.TierOrder, heldItems[k].Tier))
+                        .ThenBy(k => k))
+            : Enumerable.Range(0, heldItems.Count)
+                .Where(k => k != kPin)
+                .OrderByDescending(k => Array.IndexOf(RunData.TierOrder, heldItems[k].Tier))
+                .ThenByDescending(k => heldItems[k].Cells)
+                .ThenBy(k => k);
+
+        foreach (var k in otherCandidates)
+        {
+            if (cursor + heldItems[k].Cells <= problem.High + 1)
+            {
+                starts[k] = cursor;
+                cursor += heldItems[k].Cells;
+            }
+        }
+        if (!PlacementCheck.Valid(problem, starts)) return null;
+        var benched = othersCells + heldItems.Where((_, k) => starts[k] < 0).Sum(h => h.Cells);
+        return benched <= StashCells ? starts : null;
+    }
+
+    private void PlaceByProvider(bool allowRebalanceFallback = true)
     {
         var problem = PlacementProblem();
+        var heldItems = _board.Concat(_stash).Where(h => _repo.Items.ContainsKey(h.Card.Id)).ToList();
+        var othersCells = _board.Concat(_stash).Where(h => !_repo.Items.ContainsKey(h.Card.Id)).Sum(h => h.Cells);
+        var pinIdxs = (PinCardOnBoard is { } pinId && _day < PinUntilDay)
+            ? Enumerable.Range(0, heldItems.Count).Where(k => heldItems[k].Card.Id == pinId).ToList()
+            : null;
+        var pinActive = pinIdxs is { Count: > 0 };
+
         int[]? starts = null;
         if (PlacementProvider is ModelPlacement mp)
         {
-            var othersCells = _board.Concat(_stash).Where(h => !_repo.Items.ContainsKey(h.Card.Id)).Sum(h => h.Cells);
-            var heldItems = _board.Concat(_stash).Where(h => _repo.Items.ContainsKey(h.Card.Id)).ToList();
-            foreach (var cand in mp.Ranked(problem))
+            if (UseVersusPicker)
+            {
+                Interlocked.Increment(ref VersusPickCalls);
+                SlotVersusPickCalls++;
+            }
+            var validRanked = new List<int[]>();
+            foreach (var cand in mp.Ranked(problem, forceVersus: UseVersusPicker))
             {
                 if (cand.Length != problem.Pieces.Count || !PlacementCheck.Valid(problem, cand)) continue;
                 var benched = othersCells + heldItems.Where((_, k) => cand[k] < 0).Sum(h => h.Cells);
-                if (benched <= StashCells) { starts = cand; break; }
+                if (benched <= StashCells) validRanked.Add(cand);
+            }
+            if (!pinActive)
+            {
+                if (validRanked.Count > 0) starts = validRanked[0];
+            }
+            else
+            {
+                var hit = validRanked.FirstOrDefault(c => pinIdxs!.Any(k => c[k] >= 0));
+                if (hit is not null)
+                {
+                    starts = hit;
+                    Interlocked.Increment(ref PinBeamHit);
+                    SlotPinBeamHit++;
+                }
+                else
+                {
+                    var baseStarts = validRanked.Count > 0 ? validRanked[0] : problem.Current;
+                    var forced = BuildPinnedLayout(problem, heldItems, othersCells, pinIdxs!, baseStarts);
+                    if (forced is not null)
+                    {
+                        starts = forced;
+                        Interlocked.Increment(ref PinForcedSwap);
+                        SlotPinForcedSwap++;
+                    }
+                    else
+                    {
+                        starts = validRanked.Count > 0 ? validRanked[0] : null;
+                        Interlocked.Increment(ref PinUnsatisfied);
+                        SlotPinUnsatisfied++;
+                    }
+                }
             }
         }
         else
@@ -301,24 +423,58 @@ public sealed partial class RunSimulator
             starts = PlacementProvider!.Place(problem);
             // Person.Place() (PlayServer) may call PlayReconcile() and reorder _board/_stash; refresh problem before Valid.
             problem = PlacementProblem();
+            heldItems = _board.Concat(_stash).Where(h => _repo.Items.ContainsKey(h.Card.Id)).ToList();
+            othersCells = _board.Concat(_stash).Where(h => !_repo.Items.ContainsKey(h.Card.Id)).Sum(h => h.Cells);
+            if (pinActive && starts is not null && starts.Length == problem.Pieces.Count && PlacementCheck.Valid(problem, starts))
+            {
+                pinIdxs = Enumerable.Range(0, heldItems.Count).Where(k => heldItems[k].Card.Id == PinCardOnBoard!.Value).ToList();
+                if (pinIdxs.Any(k => starts[k] >= 0))
+                {
+                    Interlocked.Increment(ref PinBeamHit);
+                    SlotPinBeamHit++;
+                }
+                else
+                {
+                    var forced = BuildPinnedLayout(problem, heldItems, othersCells, pinIdxs, starts);
+                    if (forced is not null)
+                    {
+                        starts = forced;
+                        Interlocked.Increment(ref PinForcedSwap);
+                        SlotPinForcedSwap++;
+                    }
+                    else
+                    {
+                        Interlocked.Increment(ref PinUnsatisfied);
+                        SlotPinUnsatisfied++;
+                    }
+                }
+            }
         }
         if (starts is null || starts.Length != problem.Pieces.Count || !PlacementCheck.Valid(problem, starts))
         {
             Interlocked.Increment(ref ProviderFallbacks);
-            _placed = null;
-            Rebalance();
+            SlotProviderFallbacks++;
+            if (allowRebalanceFallback)
+            {
+                _placed = null;
+                Rebalance();
+            }
             return;
         }
         // The same pieces in the same order as PlacementProblem() lists them.
-        var held = _board.Concat(_stash).Where(h => _repo.Items.ContainsKey(h.Card.Id)).ToList();
+        var held = heldItems;
         var others = _board.Concat(_stash).Where(h => !_repo.Items.ContainsKey(h.Card.Id)).ToList();
         var placed = held.Select((h, k) => (Held: h, Socket: starts[k])).Where(p => p.Socket >= 0).OrderBy(p => p.Socket).ToList();
         _board.Clear();
         _board.AddRange(placed.Select(p => p.Held));
         // What is left waits in the stash; past its cells it is sold, as in Rebalance.
+        // When CommitActive, commit-locked item is ordered first in stash so it never overflows to auto-sell.
         _stash.Clear();
         var stashCells = 0;
-        foreach (var h in others.Concat(held.Where((_, k) => starts[k] < 0)))
+        var stashCandidates = CommitActive
+            ? others.Concat(held.Where((_, k) => starts[k] < 0)).OrderByDescending(IsCommitLocked)
+            : others.Concat(held.Where((_, k) => starts[k] < 0));
+        foreach (var h in stashCandidates)
         {
             if (stashCells + h.Cells <= StashCells)
             {
@@ -327,6 +483,9 @@ public sealed partial class RunSimulator
             }
             else
             {
+                if (IsCommitLocked(h))
+                    throw new InvalidOperationException(
+                        $"PlaceByProvider overflow cannot auto-sell commit-locked item {h.Card.Name} (uid={h.Uid}, day={_day}, until={CommitUntilDay})");
                 AddGold(SellValue(h));
                 Note("sold", $"{h.Card.Name}@{h.Tier}");
                 Interlocked.Increment(ref RebalanceSales);

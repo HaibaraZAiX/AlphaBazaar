@@ -66,7 +66,7 @@ public static class PlacementScore
     public static readonly CombatRules Rules = new()
         { BurnDecayIsPercent = true, CritEnabled = true, TempoEnabled = true, MutualKnockoutGoesToPlayer = true };
 
-    /// <summary>reference objective: the board alone against a dummy that cannot die or act, sandstorm
+    /// <summary>LookingIN's objective: the board alone against a dummy that cannot die or act, sandstorm
     /// off, for horizonMs. Everything it deals, plus defenseWeight times the shield, healing,
     /// regeneration and lifesteal it makes (requested amounts: the board is never hurt). The dummy's
     /// maximum health is the board's own, as a same-day opponent's would be; only its current health
@@ -198,7 +198,7 @@ public sealed record PlacementResult(int[] Starts, double Checked, double Curren
 }
 
 /// <summary>
-/// A placement calculator after reference (its Windows worker's ComputePlacement): score layouts
+/// A placement calculator after LookingIN's (its Windows worker's ComputePlacement): score layouts
 /// with the simulator, cover the whole layout space when it is small and climb from the current
 /// layout and random restarts when it is not, then score the best few again on fresh seeds and
 /// keep the one that holds up, so a layout that was only lucky on the search seeds is not picked.

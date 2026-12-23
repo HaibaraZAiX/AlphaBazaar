@@ -33,15 +33,29 @@ VOCAB_DB = VOCAB_19_2 if IS_S20 else DATA["--db"]
 PLACER_DIR = os.path.join(CACHE, "placer")
 PLACER_SERVE = os.path.join(CACHE, "src", "tools", "placement_s20", "serve.py")
 SERVER_RL = os.path.join(CACHE, "src", "tools", "rl")
+SERVER_V4 = os.path.join(CACHE, "src", "tools", "v4")
 MIDGAME_DIR = os.path.join(CACHE, "train_midgame")
 HAS_SELL_UNIFIED = os.path.exists(os.path.join(MIDGAME_DIR, "sell_unified.py"))
+
+
+def _policy_config():
+    path = os.path.join(CACHE, "model", "policy_config.json")
+    if os.path.exists(path):
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    return {}
+
+
+def _is_v4_config(cfg=None):
+    cfg = _policy_config() if cfg is None else cfg
+    return cfg.get("family") == "v4"
 
 
 def _want_sell_targets():
     env = os.environ.get("LIVE_RL_SELL_TARGETS")
     if env is not None:
         return env not in ("", "0", "false", "False")
-    return HAS_SELL_UNIFIED
+    return _is_v4_config() or HAS_SELL_UNIFIED
 
 
 def placement_args(db=None):
@@ -95,6 +109,16 @@ def sandbox_args(command, extra=(), db=None):
             args += ["--sell-targets"]
         if "--opt-ent" not in extra_list:
             args += ["--opt-ent"]
+    cfg = _policy_config()
+    if _is_v4_config(cfg):
+        pk = int(os.environ.get("LIVE_RL_POOL_CARDS", cfg.get("pool_cards", 48)))
+        ps = int(os.environ.get("LIVE_RL_POOL_SAMPLES", cfg.get("pool_samples", 64)))
+        if "--pool-cards" not in extra_list:
+            args += ["--pool-cards", str(pk)]
+        if "--pool-samples" not in extra_list:
+            args += ["--pool-samples", str(ps)]
+        if cfg.get("pool_dedup_card") and "--pool-dedup-card" not in extra_list:
+            args += ["--pool-dedup-card"]
     if "--placement-provider" not in extra_list:
         args += placement_args(db=active_db)
     return args + extra_list
@@ -150,6 +174,39 @@ def server_rl():
     import bazaar_env  # noqa: F401
     import model  # noqa: F401
     return sys.modules["bazaar_env"], sys.modules["model"]
+
+
+def server_v4():
+    """V4 clean Entity-Transformer modules (v4_policy.py, v4_card_tables.py)."""
+    server_rl()
+    if SERVER_V4 not in sys.path:
+        sys.path.insert(0, SERVER_V4)
+    import v4_card_tables  # noqa: F401
+    import v4_policy  # noqa: F401
+    return sys.modules["v4_policy"], sys.modules["v4_card_tables"]
+
+
+def _register_v4_record_fields(bazaar_env, model, np):
+    """Extend record_dtype and model.FIELDS for native V4 sell-target trailers (no Policy monkey-patching)."""
+    if not getattr(bazaar_env, "_v4_fields_registered", False):
+        orig_dtype = bazaar_env.record_dtype
+
+        def record_dtype(h):
+            base = orig_dtype(h)
+            extra = []
+            if h.get("S"):
+                extra += [("ent_sold", "u1", (h["E"],)), ("sell_row", "u1")]
+            if h.get("ST"):
+                extra += [("start_type", "u1")]
+            if h.get("OE"):
+                extra += [("opt_ent", "i1", (h["O"],))]
+            return np.dtype(base.descr + extra) if extra else base
+
+        bazaar_env.record_dtype = record_dtype
+        bazaar_env._v4_fields_registered = True
+    for f in ("ent_sold", "sell_row", "opt_ent", "start_type"):
+        if f not in model.FIELDS:
+            model.FIELDS = tuple(model.FIELDS) + (f,)
 
 
 def _patch_sell_unified(bazaar_env, model, torch, np, state):
@@ -273,29 +330,59 @@ def _patch_sell_unified(bazaar_env, model, torch, np, state):
 
 
 class Champion:
-    """The trial's policy as ar/evaluate_frozen.py builds it: Policy(header, **policy_config), greedy argmax over
-    the legal options."""
+    """Loads the active policy (native V4Policy or legacy v0.1 Policy) and scores legal options."""
 
-    def __init__(self, header, device="cpu"):
+    def __init__(self, header, device="cpu", live_db=None):
         import numpy as np
         import torch
         bazaar_env, model = server_rl()
         self.np, self.torch, self.model = np, torch, model
         ckpt_path = os.path.join(CACHE, "model", "model.pt")
+        config = _policy_config()
         try:
             state = torch.load(ckpt_path, map_location="cpu", weights_only=True)
         except TypeError:
             state = torch.load(ckpt_path, map_location="cpu")
-        if "opt_ent_proj.cand_proj.weight" in state:
-            _patch_sell_unified(bazaar_env, model, torch, np, state)
-        self.dtype = bazaar_env.record_dtype(header)
-        assert self.dtype.itemsize == header["record_bytes"], (self.dtype.itemsize, header["record_bytes"])
-        config = json.load(open(os.path.join(CACHE, "model", "policy_config.json")))
-        self.policy = model.Policy(header, **config)
-        self.policy.load_state_dict(state, strict=True)
+
+        if _is_v4_config(config):
+            _register_v4_record_fields(bazaar_env, model, np)
+            v4_policy_mod, v4_tables_mod = server_v4()
+            self.dtype = bazaar_env.record_dtype(header)
+            assert self.dtype.itemsize == header["record_bytes"], (self.dtype.itemsize, header["record_bytes"])
+            self.policy = v4_policy_mod.V4Policy.from_config(header, config, dropout=0.0)
+            self.policy.load_state_dict(state, strict=True)
+            # If the user's live GameData.db was updated past the baked patch, recompile its AST card slot on the fly.
+            self._maybe_refresh_v4_card_slot(config, v4_tables_mod, live_db)
+        else:
+            if "opt_ent_proj.cand_proj.weight" in state:
+                _patch_sell_unified(bazaar_env, model, torch, np, state)
+            self.dtype = bazaar_env.record_dtype(header)
+            assert self.dtype.itemsize == header["record_bytes"], (self.dtype.itemsize, header["record_bytes"])
+            self.policy = model.Policy(header, **config)
+            self.policy.load_state_dict(state, strict=True)
+
         self.policy.eval()
         self.device = device
         self.policy.to(device)
+
+    def _maybe_refresh_v4_card_slot(self, config, v4_tables_mod, live_db):
+        if not live_db or not os.path.exists(live_db) or not os.path.exists(VOCAB_DB):
+            return
+        vocab_file = config.get("card_vocab_path", "v4_card_vocab.json")
+        vocab_path = vocab_file if os.path.isabs(vocab_file) else os.path.join(CACHE, "model", vocab_file)
+        if not os.path.exists(vocab_path):
+            return
+        slot_idx = int(config.get("default_patch_idx", 0))
+        with open(vocab_path, encoding="utf-8") as f:
+            vmeta = json.load(f)
+        live_sha = v4_tables_mod.file_sha256(live_db)
+        known_shas = vmeta.get("db_sha256", [])
+        if 0 <= slot_idx < len(known_shas) and live_sha == known_shas[slot_idx]:
+            return
+        idx_t, num_t, _ = v4_tables_mod.compile_patch_db(
+            live_db, vmeta["names"], vmeta["opcode_counts"], vocab_db=VOCAB_DB
+        )
+        self.policy.swap_patch_slot(slot_idx, idx_t, num_t)
 
     def records(self, encoded):
         """base64 records (or raw bytes) -> structured numpy array."""

@@ -1,14 +1,31 @@
 # AlphaBazaar — In-Game Advisor HUD & RL Agent Plugin
 
-> 本地 CPU 即可运行的《大巴扎（The Bazaar）》王者级强化学习 AI 插件（Vanessa 专精，94 局实机排位从钻石一路打到全球传说 **`#5,903`**），支持 **游戏内可拖动黑金小悬浮窗 + 推荐卡牌/按钮呼吸感黄光提示**，一键切换 **关闭 / 仅提示（军师模式）/ 自动打**。
+> 本地 CPU 即可运行的《大巴扎（The Bazaar）》强化学习 AI 插件（Vanessa 专精），支持 **游戏内可拖动黑金小悬浮窗 + 推荐卡牌/按钮呼吸感黄光提示**，一键切换 **关闭 / 仅提示（军师模式）/ 自动打**。
 >
-> **AlphaBazaar** is a local CPU-only Reinforcement Learning plugin for *The Bazaar* (Vanessa specialist, climbed from Diamond to Ranked Legend **`#5,903`** over 94 live runs), featuring a **draggable dark-gold in-game HUD**, **golden glow highlights** on recommended cards/buttons, and live **Off / Advisor / Auto** mode switching.
+> **最新更新：`v4.0`（V4 28M 架构重构版）** —— 单主干 Pre-LN Entity-Transformer（8 层 / 512 维 / 8 头 / 27.67M），原生内置卖战利品挪最左目标、无 ID 卡牌 AST 编码、动态遭遇池扩至 `PK=48` 并修复旧模拟器遭遇池泄漏 Bug。
+>
+> **AlphaBazaar** is a local CPU-only Reinforcement Learning plugin for *The Bazaar* (Vanessa specialist), featuring a **draggable dark-gold in-game HUD**, **golden glow highlights** on recommended cards/buttons, and live **Off / Advisor / Auto** mode switching.
+
+---
+
+## 更新路线图 / Roadmap
+
+1. **STEP 1 · 模型结构规整化 + 修 Bug（✅ 已完成 — 本期 `v4.0` 发布）**
+   - 推倒重写为单主干 `Pre-LN Entity-Transformer`（`d=512, L=8, H=8, 27.67M`，`RMSNorm + QK-Norm + 10 类空间位置偏置 + SwiGLU`）；
+   - 砍掉双主干（常规 + `econ`）、外挂 3 层 `BoardContext`、运行时 monkey-patch 与外挂 `sell_lora`；
+   - 原生内置卖牌目标（`sell_row / ent_sold / opt_ent`），彻底修复 `v0.1` 漏掉卖战利品挪最左模块的问题；
+   - 卡牌改用无 ID AST 编码（支持跨版本平滑迁移）+ 独立轻量遭遇嵌入表；
+   - 遭遇池从 `PK=16` 扩至 `PK=48`（64 采样），并修复旧模拟器遭遇池泄漏 Bug。
+2. **STEP 2 · 调整训练策略 / Loss（🚧 攻关中）**
+   - 重点解决「阵容转型能力缺失（大核出场率与转型测试仍偏低）」与「训练目标导致的长期视野不足（短视循环）」两个核心问题。
+3. **STEP 3 · 训练新版多英雄模型（⏳ 排期中）**
+   - 待前两步站稳后，在统一 V4 架构上扩展训练更多英雄。
 
 ---
 
 ## 核心特性 / Features
 
-- **黄光军师模式（默认推荐 / Advisor Mode）**：AI 实时读取当前商店、事件、升级与阵容局面，在推荐选中的卡牌或按钮（买 / 卖 / 刷新 / 离开 / 商人 / 野怪等）上叠加呼吸感金黄色外发光框，你自己手动点击，安全无侵入。
+- **黄光军师模式（默认推荐 / Advisor Mode）**：AI 实时读取当前商店、事件、升级与阵容局面，在推荐选中的卡牌或按钮（买 / 卖 / 刷新 / 离开 / 商人 / 野怪等）上叠加呼吸感金黄色外发光框；卖出给最左侧永久加属性的战利品时，悬浮窗会同步提示应先挪至最左的目标核心，由你自己手动点击，安全无侵入。
 - **游戏内小悬浮窗（In-Game HUD）**：黑金半透明游戏内悬浮窗，可自由拖动、一键折叠：
   - 实时显示 **Top 1–3 推荐动作与置信度进度条**、当前阶段与胜场估值；
   - 顶部三档按钮实时切换：**`关闭`** / **`仅提示`** / **`自动打`**，无需重启脚本。
@@ -28,11 +45,11 @@
 
 ```text
 ├── plugin/                  # BepInEx 插件（StateDumpPlugin.cs：状态桥接 + 黄光高亮 + 悬浮窗 HUD）
-├── bridge/                  # C# 沙盒与实机桥接（LiveRl/*.cs + BazaarSandbox）
+├── bridge/                  # C# 沙盒与实机桥接（LiveRl/*.cs + BazaarSandbox，含 PK=48 与遭遇池修复）
 ├── python/
-│   ├── live_rl/             # 推理驱动（drive.py, bridge.py）
+│   ├── live_rl/             # 推理驱动（drive.py, bridge.py，原生支持 V4 与旧版 v0.1 权重）
 │   └── bazaar_plugin/       # 状态读写与节拍控制
-├── runtime/                 # 最小推理模型代码与配置（权重文件从 Releases 下载放入此处）
+├── runtime/                 # 最小推理模型代码（v4_policy.py / v4_card_tables.py 等）与配置
 └── scripts/                 # 一键编译安装与启动脚本（setup.sh, run_advisor.sh）
 ```
 
@@ -53,8 +70,8 @@ chmod +x scripts/*.sh
 > 若游戏不在默认 Steam 目录，可在运行前指定：`BAZAAR_GAME="/path/to/The Bazaar" ./scripts/setup.sh`
 
 ### 3. 放入模型权重（GitHub Releases）
-从本仓库 **Releases** 页面下载模型权重包（`alphabazaar-v0.1-weights.tar.gz`）并解压到 `runtime/` 下：
-- `runtime/model/model.pt`（AlphaBazaar v0.1 策略权重，约 33 MB）
+从本仓库 **Releases** 页面下载 **V4 28M** 模型权重包（`alphabazaar-v4-28m-weights.tar.gz`）并解压到 `runtime/` 下：
+- `runtime/model/model.pt`（AlphaBazaar V4 28M 重构版权重，约 137 MB，内置多版本 AST 卡牌表）
 - `runtime/model/opponent_copies.tsv`
 - `runtime/placer/{model.pt, critic.pt, card_text_emb.pt}`（Placement v3 摆位模型，约 14 MB）
 - `runtime/data/{vocab_19_2.db, ghost_pool.jsonl}`
@@ -68,12 +85,19 @@ chmod +x scripts/*.sh
 
 ---
 
-## 模型说明 / Model Notes
+## 版本与评测说明 / Releases & Benchmarks
 
-- **AlphaBazaar v0.1（首个公开发布版本）**：
-  - 英雄支持：Vanessa（当前版本专精）
-  - 实机战绩：94 局排位从钻石一路打到全球传说 **`#5,903`**（钻石前 33 局场均 8.94 胜、十胜率 63.6%、PvP 胜率 73.2%）
-  - 架构特点：RL 策略与胜场价值网络 + Placement v3 专职摆位神经网络 + 战前 32 套梯队对手陪练评估
+### `v4.0` — AlphaBazaar V4 28M 重构版（当前推荐）
+- **英雄支持**：Vanessa（当前版本专精）
+- **架构**：单主干 `Pre-LN Entity-Transformer`（8 层 / 512 维 / 8 头 / 27.67M，`RMSNorm + QK-Norm + 10 类空间位置偏置 + SwiGLU`），原生内置卖牌目标，动态遭遇池 `PK=48` + 遭遇池泄漏 Bug 修复
+- **离线评测对比**：
+  - **自然对局**（`G2_Natural`, n=200）：场均 **`8.985 胜` / 十胜率 `67.5%`**（对标 `v0.1` 均胜持平、十胜率 `+3.1pp`；双方存活过第 12 天的对局 `9.360` 胜反超内部 `V2.1` 的 `9.146` 胜）
+  - **残局接手改善**（对比内部 `V2.1`）：中途接手人类第 9–11 天残局十胜率 **`31.0% → 46.5%`（`+15.5pp`）**；第 6–8 天接手 **`+0.485 胜`**
+  - **禁用常用 Top-3 核**（`G3b`）：**`+0.450 胜`**（`6.317 → 6.767`）
+- **已知局限（STEP 2 攻关中）**：自然对局目前仍高度偏好皮皮虾（约 80%），商店刷出传统大核时的主动转型能力与长期视野仍在迭代解决中。
+
+### `v0.1.0` — 初版公开发布（历史归档）
+- 94 局实机排位从钻石一路打到全球传说 **`#5,903`**（钻石前 33 局场均 `8.94 胜`、十胜率 `63.6%`、PvP 胜率 `73.2%`），旧双主干 33 MB 架构（未打包卖战利品挪最左模块）。
 
 ---
 
