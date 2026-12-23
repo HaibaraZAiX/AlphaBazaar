@@ -22,7 +22,7 @@ $ErrorActionPreference = 'Stop'
 
 $WeightsName = 'alphabazaar-v4-28m-weights.tar.gz'
 $WeightsUrl = "https://github.com/dgyzmyx649/AlphaBazaar/releases/download/v4.0/$WeightsName"
-$WeightsSha256 = '4b9e44d0395547625cfe1af1952b97131658ac4e4414885f5ebbc1b012c46662'
+$WeightsSha256 = '800998a80348f90eee4ab83df52e2e18530e19dfdf48b55bef3477a1dd0c5b45'
 $VenvPython = Join-Path $RepoRoot '.venv\Scripts\python.exe'
 $PluginBuilt = Join-Path $RepoRoot 'plugin\StateDump\bin\Release\netstandard2.1\BazaarStateDump.dll'
 
